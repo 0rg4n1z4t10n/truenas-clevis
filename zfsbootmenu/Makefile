@@ -1,5 +1,5 @@
-REF ?= refs/tags/v3.0.1
-TAG ?= 20250129
+REF ?= refs/tags/v3.1.0
+TAG ?= 20260101
 
 build: build/vmlinuz.EFI
 .PHONY: build
