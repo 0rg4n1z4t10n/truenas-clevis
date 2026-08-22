@@ -3,11 +3,11 @@
 function ::passphrase {
 	while true
 	do
-		PASS="$(dialog --insecure --output-fd '2' --visit-items --passwordform 'Enter your "boot-pool" encryption passphrase.' '9' '70' '0' 'Passphrase:' '1' '10' '' '0' '30' '25' '50' 3>&2 2>&1 1>&3)"
+		PASS="$(dialog --keep-tite --title 'TrueNAS-Clevis' --insecure --passwordbox '\nEnter the encryption passphrase for "boot-pool":' '10' '70' 3>&2 2>&1 1>&3)"
 
 		if [ -z "${PASS}" ]
 		then
-			dialog --clear --title 'Error' --msgbox 'Empty passphrases are not allowed.' '5' '60' 3>&2 2>&1 1>&3
+			dialog --keep-tite --title 'Error' --msgbox '\nThe encryption passphrase cannot be empty.' '7' '70' 3>&2 2>&1 1>&3
 			continue
 		fi
 

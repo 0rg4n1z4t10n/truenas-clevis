@@ -1,39 +1,25 @@
 #!/bin/bash -e
 
-function ::dialogrc {
-	cat <<- EOF
-		bindkey formbox TAB FORM_NEXT
-		bindkey formbox DOWN FORM_NEXT
-		bindkey formbox BTAB FORM_PREV
-		bindkey formbox UP FORM_PREV
-		bindkey formfield TAB FORM_NEXT
-		bindkey formfield DOWN FORM_NEXT
-		bindkey formfield BTAB FORM_PREV
-		bindkey formfield UP FORM_PREV
-	EOF
-}
-
 function ::passphrase {
 	while true
 	do
-		DIALOG="$(DIALOGRC=<(::dialogrc) dialog --insecure --output-fd '2' --visit-items --passwordform 'Enter your "boot-pool" encryption passphrase.' '10' '70' '0' 'Passphrase:' '1' '10' '' '0' '30' '25' '50' 'Confirm Passphrase:' '2' '10' '' '2' '30' '25' '50' 3>&2 2>&1 1>&3)"
-		PASSES="$(sed -n '$=' <<< "${DIALOG}")"
-		PASS_0="$(sed -n '1p' <<< "${DIALOG}")"
-		PASS_1="$(sed -n '2p' <<< "${DIALOG}")"
+		PASS_0="$(dialog --keep-tite --title 'TrueNAS-Clevis' --insecure --passwordbox '\nEnter the encryption passphrase for "boot-pool":' '10' '70' 3>&2 2>&1 1>&3)"
 
-		if [ "${PASSES}" -ne 2 ] || [ -z "${PASS_0}" ] || [ -z "${PASS_1}" ]
+		if [ -z "${PASS_0}" ]
 		then
-			dialog --clear --title 'Error' --msgbox 'Empty passphrases are not allowed.' '5' '60' 3>&2 2>&1 1>&3
+			dialog --keep-tite --title 'Error' --msgbox '\nThe encryption passphrase cannot be empty.' '7' '70' 3>&2 2>&1 1>&3
 			continue
 		fi
+
+		PASS_1="$(dialog --keep-tite --title 'TrueNAS-Clevis' --insecure --passwordbox '\nConfirm the encryption passphrase for "boot-pool":' '10' '70' 3>&2 2>&1 1>&3)"
 
 		if [ "${PASS_0}" != "${PASS_1}" ]
 		then
-			dialog --clear --title 'Error' --msgbox 'Passphrases do not match.' '5' '60' 3>&2 2>&1 1>&3
+			dialog --keep-tite --title 'Error' --msgbox '\nPassphrases do not match.' '7' '70' 3>&2 2>&1 1>&3
 			continue
 		fi
 
-		echo -n "${PASS_0}"
+		echo -n "${PASS_1}"
 		break
 	done
 }
