@@ -3,7 +3,7 @@
 function ::passphrase {
 	while true
 	do
-		PASS="$(dialog --keep-tite --title 'TrueNAS-Clevis' --insecure --passwordbox '\nEnter the encryption passphrase for "boot-pool":' '10' '70' 3>&2 2>&1 1>&3)"
+		PASS="$(dialog --keep-tite --title 'TrueNAS-Clevis' --insecure --passwordbox '\nEnter the encryption passphrase for "'"${ZBM_ENCRYPTION_ROOT}"'":' '10' '70' 3>&2 2>&1 1>&3)"
 
 		if [ -z "${PASS}" ]
 		then
@@ -19,5 +19,5 @@ function ::passphrase {
 D='/run/zfs'
 mkdir -m '0700' -p "${D}"
 
-F="${D}/boot-pool.key"
+F="${D}/${ZBM_ENCRYPTION_ROOT}.key"
 [ -e "${F}" ] || ::passphrase > "${F}"
