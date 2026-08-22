@@ -2,12 +2,14 @@
 
 function ::dialogrc {
 	cat <<- EOF
+		bindkey formbox TAB FORM_NEXT
+		bindkey formbox DOWN FORM_NEXT
+		bindkey formbox BTAB FORM_PREV
+		bindkey formbox UP FORM_PREV
 		bindkey formfield TAB FORM_NEXT
 		bindkey formfield DOWN FORM_NEXT
+		bindkey formfield BTAB FORM_PREV
 		bindkey formfield UP FORM_PREV
-		bindkey formbox DOWN FORM_NEXT
-		bindkey formbox TAB FORM_NEXT
-		bindkey formbox UP FORM_PREV
 	EOF
 }
 
