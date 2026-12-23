@@ -364,6 +364,8 @@ def main():
     for src, dst in ((args.efi, "BOOTx64.EFI"), (args.make_sh, "make.sh"), (HERE / "e2e-install.py", "e2e-install.py")):
         (srv / dst).write_bytes(src.read_bytes())
     efi_sum = hashlib.sha256(args.efi.read_bytes()).hexdigest()
+    # grub-install checks the image against the SHA256SUMS next to it.
+    (srv / "SHA256SUMS").write_text(f"{efi_sum}  BOOTx64.EFI\n")
 
     (args.work / "OVMF_VARS.fd").write_bytes(args.ovmf_vars.read_bytes())
     subprocess.run(["qemu-img", "create", "-f", "qcow2", str(args.work / "disk.qcow2"), "32G"], check=True)

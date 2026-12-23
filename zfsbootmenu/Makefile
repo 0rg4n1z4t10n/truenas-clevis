@@ -1,5 +1,7 @@
 REF ?= refs/tags/v3.1.0
 TAG ?= 20260101
+# Digest of ghcr.io/zbm-dev/zbm-builder:$(TAG), so the builder cannot change under the tag.
+DIGEST ?= sha256:b4e78bd7019054268ec833ac22b154fb157aa5c7e49ce77aab288ab61a0844b4
 
 # Extra arguments for build-init.sh in the builder, e.g. -e YQ_EXPRESSION to
 # change config.yaml for a test build.
@@ -40,4 +42,4 @@ dracut.conf.d/%.conf:
 	curl -fLO --output-dir '$(dir $@)' 'https://github.com/zbm-dev/zfsbootmenu/raw/$(REF)/etc/zfsbootmenu/$@'
 
 build/vmlinuz.EFI: dracut.conf.d/common.conf dracut.conf.d/omit-drivers.conf dracut.conf.d/recovery.conf dracut.conf.d/zfsbootmenu.conf zbm-builder.sh src/jose.tar.gz src/clevis.tar.gz
-	./zbm-builder.sh $(foreach _,$(notdir $(wildcard ../clevis/zfs/*)),-O '--volume=../clevis/zfs/$_:/usr/bin/clevis-zfs-$_:ro') -O '--volume=$(CURDIR)/src:/src:ro' -i 'ghcr.io/zbm-dev/zbm-builder:$(TAG)' -- -p 'clevis' -p 'dialog' $(ZBM_EXTRA)
+	./zbm-builder.sh $(foreach _,$(notdir $(wildcard ../clevis/zfs/*)),-O '--volume=../clevis/zfs/$_:/usr/bin/clevis-zfs-$_:ro') -O '--volume=$(CURDIR)/src:/src:ro' -i 'ghcr.io/zbm-dev/zbm-builder:$(TAG)@$(DIGEST)' -- -p 'clevis' -p 'dialog' $(ZBM_EXTRA)
