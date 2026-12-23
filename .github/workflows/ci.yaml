@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Embedded copies of sbin/ are up to date
+        run: |
+          make embed
+          git diff --exit-code -- docs/make.sh zfsbootmenu/hooks/boot-sel.d/10-patch-initrd.sh
+
+      - name: ShellCheck
+        run: |
+          shellcheck --version
+          shellcheck -S error \
+            clevis/zfs/* sbin/* docs/make.sh hack/embed.sh \
+            zfsbootmenu/hooks/*/* zfsbootmenu/rc.pre.d/* tests/*.sh
+
+  zfs:
+    name: clevis zfs on ZFS with Tang
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install ZFS, Tang and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            zfsutils-linux tang socat curl lsof \
+            meson ninja-build gcc pkg-config \
+            libjansson-dev libssl-dev zlib1g-dev
+          sudo modprobe zfs
+          zfs version
+
+      - name: Build the jose and clevis that go into the EFI
+        run: tests/build-clevis.sh "${RUNNER_TEMP}/clevis"
+
+      - name: Test
+        run: |
+          sudo env \
+            PATH="${RUNNER_TEMP}/clevis/bin:${PATH}" \
+            LD_LIBRARY_PATH="${RUNNER_TEMP}/clevis/lib" \
+            TANGD=/usr/libexec/tangd \
+            TANGD_KEYGEN=/usr/libexec/tangd-keygen \
+            tests/zfs.sh
+
+  efi:
+    name: Build ZFSBootMenu EFI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build
+        run: make all
+
+      - name: Embedded copies of sbin/ are up to date after make all
+        run: git diff --exit-code
+
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp zfsbootmenu/build/vmlinuz.EFI dist/BOOTx64.EFI
+          cp docs/make.sh dist/make.sh
+          (cd dist && sha256sum BOOTx64.EFI make.sh > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [lint, zfs, efi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: dist
+          path: dist/
+
+      - name: Pick the next version
+        id: version
+        run: |
+          if TAG="$(git describe --tags --exact-match --match 'v[0-9]*.[0-9]*.[0-9]*' HEAD 2>/dev/null)"
+          then
+            echo "HEAD is already ${TAG}; nothing to release."
+            echo "tag=" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          LAST="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)"
+          LAST="${LAST:-v0.0.0}"
+          IFS=. read -r MAJ MIN PAT <<< "${LAST#v}"
+          echo "tag=v${MAJ}.${MIN}.$((PAT + 1))" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh release create "${TAG}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "${TAG}" \
+            --generate-notes

@@ -10,7 +10,7 @@ Clevis on TrueNAS Community
 3. Run the following command:
 
 ```sh
-. <(curl -L --doh-url 'https://1.1.1.1/dns-query' 'https://t0rr3sp3dr0.github.io/truenas-clevis/make.sh')
+. <(curl -L --doh-url 'https://1.1.1.1/dns-query' 'https://github.com/0rg4n1z4t10n/truenas-clevis/releases/latest/download/make.sh')
 ```
 
 4. Enter your _boot-pool_ encryption passphrase.

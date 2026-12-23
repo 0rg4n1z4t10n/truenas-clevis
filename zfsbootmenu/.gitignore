@@ -5,3 +5,4 @@
 /dracut.conf.d/user_hooks.conf
 /dracut.conf.d/zfsbootmenu.conf
 /zbm-builder.sh
+/src

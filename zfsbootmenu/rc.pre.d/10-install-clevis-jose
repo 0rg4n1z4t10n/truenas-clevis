@@ -1,0 +1,51 @@
+#!/bin/bash -e
+
+# Runs inside the zbm-builder container before the EFI is generated.
+#
+# The image installs Void's clevis and jose (-p clevis). Those cannot decrypt
+# from Tang servers whose exchange key lives in a secure element
+# (latchset/tang#159), so build the patched jose and clevis from the sources
+# fetched by the Makefile and install them over the packaged ones.
+
+SRC='/src'
+
+xbps-install -y \
+	gcc \
+	jansson-devel \
+	meson \
+	ninja \
+	openssl-devel \
+	pkg-config \
+	zlib-devel
+
+B="$(mktemp -d)"
+
+for PKG in jose clevis
+do
+	mkdir -p "${B}/${PKG}"
+	tar -xzf "${SRC}/${PKG}.tar.gz" --strip-components=1 -C "${B}/${PKG}"
+done
+
+meson setup "${B}/jose/build" "${B}/jose" \
+	--prefix=/usr \
+	--libdir=lib \
+	--buildtype=release \
+	-Ddocs=disabled
+meson install -C "${B}/jose/build"
+
+meson setup "${B}/clevis/build" "${B}/clevis" \
+	--prefix=/usr \
+	--libdir=lib \
+	--buildtype=release \
+	-Duser=root \
+	-Dgroup=root
+meson install -C "${B}/clevis/build"
+
+ldconfig
+
+# Fail the build if the packaged binaries are still the ones on PATH.
+jose jwk pub --help 2>&1 | grep -q -- '--flip'
+grep -q 'ECDH-ES+A256KW' /usr/bin/clevis-encrypt-tang
+grep -q -- '--flip' /usr/bin/clevis-decrypt-tang
+
+rm -Rf "${B}"

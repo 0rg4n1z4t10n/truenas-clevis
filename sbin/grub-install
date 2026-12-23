@@ -36,4 +36,4 @@ case "${TGT}" in
 esac
 
 mkdir -p "${MNT}/${EFI:-boot/efi}/EFI/debian"
-curl -Lo "${MNT}/${EFI:-boot/efi}/EFI/debian/grubx64.efi" --doh-url "${TRUENAS_CLEVIS_DOH_URL:-https://1.1.1.1/dns-query}" "${TRUENAS_CLEVIS_EFI_URL:-https://github.com/t0rr3sp3dr0/truenas-clevis/releases/latest/download/BOOTx64.EFI}"
+curl -fLo "${MNT}/${EFI:-boot/efi}/EFI/debian/grubx64.efi" --doh-url "${TRUENAS_CLEVIS_DOH_URL:-https://1.1.1.1/dns-query}" "${TRUENAS_CLEVIS_EFI_URL:-https://github.com/0rg4n1z4t10n/truenas-clevis/releases/latest/download/BOOTx64.EFI}"

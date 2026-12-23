@@ -1,6 +1,12 @@
 REF ?= refs/tags/v3.1.0
 TAG ?= 20260101
 
+# Patched jose and clevis (latchset/tang#159), built into the EFI image.
+JOSE_REPO ?= https://github.com/0rg4n1z4t10n/jose
+JOSE_REF ?= db0c9a226174d0ff2fd4c1d2f94e884acb27bdfd
+CLEVIS_REPO ?= https://github.com/0rg4n1z4t10n/clevis
+CLEVIS_REF ?= 4468816f001cb0b45b7a557fe7dbb25b4e3519b9
+
 build: build/vmlinuz.EFI
 .PHONY: build
 
@@ -9,17 +15,25 @@ clean:
 .PHONY: clean
 
 zbm-builder.sh:
-	curl -LO --output-dir '$(dir $@)' 'https://github.com/zbm-dev/zfsbootmenu/raw/$(REF)/$@'
+	curl -fLO --output-dir '$(dir $@)' 'https://github.com/zbm-dev/zfsbootmenu/raw/$(REF)/$@'
 	chmod +x $@
 
 dracut.conf.d/recovery.conf:
-	curl -LO --output-dir '$(dir $@)' 'https://github.com/zbm-dev/zfsbootmenu/raw/$(REF)/etc/zfsbootmenu/recovery.conf.d/$(@:dracut.conf.d/%=%)'
+	curl -fLO --output-dir '$(dir $@)' 'https://github.com/zbm-dev/zfsbootmenu/raw/$(REF)/etc/zfsbootmenu/recovery.conf.d/$(@:dracut.conf.d/%=%)'
 
 dracut.conf.d/common.conf:
-	curl -LO --output-dir '$(dir $@)' 'https://github.com/zbm-dev/zfsbootmenu/raw/$(REF)/etc/zfsbootmenu/release.conf.d/$(@:dracut.conf.d/%=%)'
+	curl -fLO --output-dir '$(dir $@)' 'https://github.com/zbm-dev/zfsbootmenu/raw/$(REF)/etc/zfsbootmenu/release.conf.d/$(@:dracut.conf.d/%=%)'
 
-%:
-	curl -LO --output-dir '$(dir $@)' 'https://github.com/zbm-dev/zfsbootmenu/raw/$(REF)/etc/zfsbootmenu/$@'
+src/jose.tar.gz:
+	mkdir -p '$(dir $@)'
+	curl -fL -o '$@' '$(JOSE_REPO)/archive/$(JOSE_REF).tar.gz'
 
-build/vmlinuz.EFI: dracut.conf.d/common.conf dracut.conf.d/omit-drivers.conf dracut.conf.d/recovery.conf dracut.conf.d/zfsbootmenu.conf zbm-builder.sh
-	./zbm-builder.sh $(foreach _,$(notdir $(wildcard ../clevis/zfs/*)),-O '--volume=../clevis/zfs/$_:/usr/bin/clevis-zfs-$_:ro') -i 'ghcr.io/zbm-dev/zbm-builder:$(TAG)' -- -p 'clevis' -p 'dialog'
+src/clevis.tar.gz:
+	mkdir -p '$(dir $@)'
+	curl -fL -o '$@' '$(CLEVIS_REPO)/archive/$(CLEVIS_REF).tar.gz'
+
+dracut.conf.d/%.conf:
+	curl -fLO --output-dir '$(dir $@)' 'https://github.com/zbm-dev/zfsbootmenu/raw/$(REF)/etc/zfsbootmenu/$@'
+
+build/vmlinuz.EFI: dracut.conf.d/common.conf dracut.conf.d/omit-drivers.conf dracut.conf.d/recovery.conf dracut.conf.d/zfsbootmenu.conf zbm-builder.sh src/jose.tar.gz src/clevis.tar.gz
+	./zbm-builder.sh $(foreach _,$(notdir $(wildcard ../clevis/zfs/*)),-O '--volume=../clevis/zfs/$_:/usr/bin/clevis-zfs-$_:ro') -O '--volume=$(CURDIR)/src:/src:ro' -i 'ghcr.io/zbm-dev/zbm-builder:$(TAG)' -- -p 'clevis' -p 'dialog'
