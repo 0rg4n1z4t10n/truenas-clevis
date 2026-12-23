@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import http.server
 import os
+import codecs
 import re
 import socket
 import subprocess
@@ -40,6 +41,7 @@ HTTP_PORT, TANG_PORT, FLIP_PORT, WEB_PORT = 18000, 17500, 17502, 18080
 PASS = "e2e boot-pool passphrase"
 ADMIN = "e2e-admin-password"
 
+PARTIAL = re.compile(r"\x1b(\[[0-9;?]*[ -/]*|[()]|\][^\x07]{0,256})?$")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][0-9A-Za-z]|\x1b[=>78DEHMc]|\x1b\][^\x07]*\x07|[\x00-\x08\x0b-\x1f\x7f]")
 
 
@@ -69,6 +71,10 @@ class Console:
         self.pos = 0
         self.lock = threading.Condition()
         self.closed = False
+        # Escape codes and UTF-8 characters can be split across reads: decode
+        # incrementally and hold back an unfinished escape code.
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.carry = ""
         threading.Thread(target=self._reader, daemon=True).start()
 
     def _reader(self):
@@ -84,7 +90,13 @@ class Console:
                 return
             self.raw.write(data)
             self.raw.flush()
-            clean = ANSI.sub("", data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n"))
+            chunk = self.carry + self.decoder.decode(data)
+            self.carry = ""
+            if part := PARTIAL.search(chunk):
+                chunk, self.carry = chunk[:part.start()], part.group(0)
+            if chunk.endswith("\r"):
+                chunk, self.carry = chunk[:-1], "\r" + self.carry
+            clean = ANSI.sub("", chunk.replace("\r\n", "\n").replace("\r", "\n"))
             sys.stdout.write(clean)
             sys.stdout.flush()
             with self.lock:
@@ -290,7 +302,7 @@ def stage_bind(args):
     try:
         # README steps 6 to 8: Esc during the countdown, the passphrase, then
         # Ctrl+R in the menu for the recovery shell.
-        con.expect([r"\[ESCAPE\] boot menu"], 600)
+        con.expect([r"ESCAPE\W*boot menu"], 600)
         time.sleep(1)
         con.send("\x1b")
         while True:
