@@ -335,8 +335,9 @@ def stage_bind(args):
         if m.group(1) != "0":
             raise Fail("clevis zfs bind failed")
         con.sh("clevis zfs list", ok=False)
-        con.sh("zfs get -H -o value io.github.latchset.clevis:cur:slt_00_jwe_prt_00 boot-pool "
-               "| cut -d. -f1 | jose b64 dec -i- | grep -q '\"alg\":\"ECDH-ES\"'")
+        # New bindings use the standard format. The EFI has no cut or awk.
+        con.sh("J=$(zfs get -H -o value io.github.latchset.clevis:cur:slt_00_jwe_prt_00 boot-pool)")
+        con.sh("jose b64 dec -i- <<< \"${J%%.*}\" | grep -q '\"alg\":\"ECDH-ES\"'")
         con.sh("zfs get -H -o value -s local io.github.latchset.clevis:cur:slts boot-pool | grep -qx 1")
         # Make TrueNAS log to the serial console too, so failures can be read.
         con.sh("for D in $(zfs get -H -o name -s local -r org.zfsbootmenu:active boot-pool/ROOT); do "
