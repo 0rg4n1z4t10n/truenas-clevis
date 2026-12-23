@@ -66,7 +66,7 @@ jobs:
             libjansson-dev libssl-dev zlib1g-dev \
             cryptsetup-bin libcryptsetup-dev luksmeta libluksmeta-dev jq keyutils
           sudo modprobe zfs
-          zfs version
+          sudo zfs version
 
       - name: Build the jose and clevis that go into the EFI
         run: tests/build-clevis.sh "${RUNNER_TEMP}/clevis"
