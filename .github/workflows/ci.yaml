@@ -29,7 +29,7 @@ jobs:
           shellcheck --version
           shellcheck -S error \
             clevis/zfs/* sbin/* docs/make.sh hack/embed.sh \
-            zfsbootmenu/hooks/*/* zfsbootmenu/rc.pre.d/* tests/*.sh
+            zfsbootmenu/hooks/*/* zfsbootmenu/rc.d/* tests/*.sh
 
   zfs:
     name: clevis zfs on ZFS with Tang
@@ -43,7 +43,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             zfsutils-linux tang socat curl lsof \
             meson ninja-build gcc pkg-config \
-            libjansson-dev libssl-dev zlib1g-dev
+            libjansson-dev libssl-dev zlib1g-dev \
+            cryptsetup-bin libcryptsetup-dev luksmeta libluksmeta-dev jq keyutils
           sudo modprobe zfs
           zfs version
 

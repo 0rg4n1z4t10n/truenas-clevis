@@ -1,6 +1,7 @@
 #!/bin/bash -e
 
-# Runs inside the zbm-builder container before the EFI is generated.
+# Runs inside the zbm-builder container before the EFI is generated (rc.d,
+# not rc.pre.d: build-init.sh only sets BUILDROOT after running rc.pre.d).
 #
 # The image installs Void's clevis and jose (-p clevis). Those cannot decrypt
 # from Tang servers whose exchange key lives in a secure element
