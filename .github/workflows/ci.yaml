@@ -60,6 +60,36 @@ jobs:
             TANGD_KEYGEN=/usr/libexec/tangd-keygen \
             tests/zfs.sh
 
+  installer:
+    name: make.sh patches the TrueNAS ${{ matrix.version }} installer
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: 25.10.10
+            iso: https://download.sys.truenas.net/TrueNAS-SCALE-Goldeye/25.10.10/TrueNAS-SCALE-25.10.10.iso
+          - version: 27.0.1
+            iso: https://iso.sys.truenas.net/TrueNAS-27/27.0.1/TrueNAS-27.0.1.iso
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libarchive-tools squashfs-tools
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/iso/*.iso
+          key: truenas-iso-${{ matrix.version }}
+
+      - name: Download and unpack the ISO
+        run: tests/iso.sh "${{ matrix.iso }}" "${RUNNER_TEMP}/iso"
+
+      - name: Apply the make.sh edits to install.py
+        run: tests/installer-patch.sh "${RUNNER_TEMP}/iso/root/usr/lib/python3/dist-packages/truenas_installer/install.py"
+
   efi:
     name: Build ZFSBootMenu EFI
     runs-on: ubuntu-latest
@@ -89,7 +119,7 @@ jobs:
   release:
     name: Release
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    needs: [lint, zfs, efi]
+    needs: [lint, zfs, installer, efi]
     runs-on: ubuntu-latest
     permissions:
       contents: write
