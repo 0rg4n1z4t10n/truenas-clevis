@@ -5,7 +5,7 @@ TAG ?= 20260101
 JOSE_REPO ?= https://github.com/0rg4n1z4t10n/jose
 JOSE_REF ?= db0c9a226174d0ff2fd4c1d2f94e884acb27bdfd
 CLEVIS_REPO ?= https://github.com/0rg4n1z4t10n/clevis
-CLEVIS_REF ?= 4468816f001cb0b45b7a557fe7dbb25b4e3519b9
+CLEVIS_REF ?= 4a2a5f7205c426f508fef30b9a2a8b1515eae321
 
 build: build/vmlinuz.EFI
 .PHONY: build

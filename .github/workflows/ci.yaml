@@ -54,8 +54,8 @@ jobs:
       - name: Test
         run: |
           sudo env \
-            PATH="${RUNNER_TEMP}/clevis/bin:${PATH}" \
-            LD_LIBRARY_PATH="${RUNNER_TEMP}/clevis/lib" \
+            PATH="${RUNNER_TEMP}/clevis/usr/bin:${PATH}" \
+            LD_LIBRARY_PATH="${RUNNER_TEMP}/clevis/usr/lib" \
             TANGD=/usr/libexec/tangd \
             TANGD_KEYGEN=/usr/libexec/tangd-keygen \
             tests/zfs.sh
