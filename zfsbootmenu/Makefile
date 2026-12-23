@@ -1,6 +1,10 @@
 REF ?= refs/tags/v3.1.0
 TAG ?= 20260101
 
+# Extra arguments for build-init.sh in the builder, e.g. -e YQ_EXPRESSION to
+# change config.yaml for a test build.
+ZBM_EXTRA ?=
+
 # Patched jose and clevis (latchset/tang#159), built into the EFI image.
 JOSE_REPO ?= https://github.com/0rg4n1z4t10n/jose
 JOSE_REF ?= db0c9a226174d0ff2fd4c1d2f94e884acb27bdfd
@@ -36,4 +40,4 @@ dracut.conf.d/%.conf:
 	curl -fLO --output-dir '$(dir $@)' 'https://github.com/zbm-dev/zfsbootmenu/raw/$(REF)/etc/zfsbootmenu/$@'
 
 build/vmlinuz.EFI: dracut.conf.d/common.conf dracut.conf.d/omit-drivers.conf dracut.conf.d/recovery.conf dracut.conf.d/zfsbootmenu.conf zbm-builder.sh src/jose.tar.gz src/clevis.tar.gz
-	./zbm-builder.sh $(foreach _,$(notdir $(wildcard ../clevis/zfs/*)),-O '--volume=../clevis/zfs/$_:/usr/bin/clevis-zfs-$_:ro') -O '--volume=$(CURDIR)/src:/src:ro' -i 'ghcr.io/zbm-dev/zbm-builder:$(TAG)' -- -p 'clevis' -p 'dialog'
+	./zbm-builder.sh $(foreach _,$(notdir $(wildcard ../clevis/zfs/*)),-O '--volume=../clevis/zfs/$_:/usr/bin/clevis-zfs-$_:ro') -O '--volume=$(CURDIR)/src:/src:ro' -i 'ghcr.io/zbm-dev/zbm-builder:$(TAG)' -- -p 'clevis' -p 'dialog' $(ZBM_EXTRA)

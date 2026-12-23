@@ -176,7 +176,7 @@ clevis zfs unlock -d "${POOL}" -s 01
 ::unlocked || ::fail 'unlock through the flipping server failed'
 grep -q 'POST /rec/' "${TMP}/flip.log" || ::fail 'flipping server was not used'
 
-::step 'a slot that cannot be decrypted falls through to the next one'
+::step 'unlock fails cleanly when no slot can be decrypted'
 kill "${PIDS[0]}"   # TANG_A down: slot 00 fails, and so does 01 (proxy to A)
 ::lock
 if clevis zfs unlock -d "${POOL}" 2>/dev/null; then ::fail 'unlock succeeded with all servers down'; fi
@@ -190,7 +190,7 @@ clevis zfs unlock -d "${POOL}"
 ::unlocked || ::fail 'unlock after restart failed'
 
 ::step 'bind an sss slot large enough to need several property parts'
-SSS="{\"t\":1,\"pins\":{\"tang\":[${TANG_B},${TANG_B},${TANG_B},${TANG_B},${TANG_B},${TANG_F}]}}"
+SSS="{\"t\":1,\"pins\":{\"tang\":[${TANG_B},${TANG_B},${TANG_B},${TANG_B},${TANG_B},${TANG_B},${TANG_B},${TANG_B},${TANG_B},${TANG_B},${TANG_B},${TANG_F}]}}"
 SSS="$(jose fmt -j "${SSS}" -o-)"
 # Inline the advertisements so the config itself is > 8192 bytes.
 ADV_B="$(jose fmt -j- -Oo- < "${TMP}/adv-${PORT_B}.jws")"
@@ -208,6 +208,15 @@ CFG="$(clevis zfs list -d "${POOL}" | awk '$2 == "02" { print $4 }')"
 clevis zfs unlock -d "${POOL}" -s 02
 ::unlocked || ::fail 'unlock with the sss slot failed'
 ::consistent
+
+::step 'slots that cannot be decrypted fall through to the next one'
+kill "${PIDS[0]}"   # TANG_A down: slots 00 and 01 fail, sss slot 02 still has B
+::lock
+clevis zfs unlock -d "${POOL}"
+::unlocked || ::fail 'unlock did not fall through to slot 02'
+socat "TCP-LISTEN:${PORT_A},bind=127.0.0.1,reuseaddr,fork" "EXEC:${TANGD} ${TMP}/db-${PORT_A}" &
+PIDS[0]="${!}"
+::wait_http "${PORT_A}"
 
 ::step 'unbind slot 00 shifts the later slots down'
 clevis zfs unbind -d "${POOL}" -s 00
