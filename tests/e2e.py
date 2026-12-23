@@ -286,15 +286,29 @@ def stage_bind(args):
     log("stage 2: first boot, bind boot-pool to Tang from the ZFSBootMenu recovery shell")
     vm = VM(args, "bind", [])
     con = vm.con
+    prompt = r"Enter the encryption passphrase for \"boot-pool\""
     try:
-        zbm_unlock_prompt(con, 600)
-        # The menu counts down to boot; Esc stops it (README step 6).
-        con.expect([r"boot-pool/ROOT/"], 300)
-        time.sleep(2)
+        # README steps 6 to 8: Esc during the countdown, the passphrase, then
+        # Ctrl+R in the menu for the recovery shell.
+        con.expect([r"\[ESCAPE\] boot menu"], 600)
+        time.sleep(1)
         con.send("\x1b")
-        time.sleep(2)
-        con.send("\x12")  # Ctrl+R: recovery shell (README step 8)
-        con.expect([r"[#$>] $"], 120)
+        while True:
+            i, _ = con.expect([prompt, r"recovery shell"], 300)
+            if i == 0:
+                time.sleep(1)
+                con.send(PASS + "\r")
+            else:
+                time.sleep(2)
+                con.send("\x12")
+                break
+        while True:
+            i, _ = con.expect([prompt, r"[#$>] $"], 120)
+            if i == 0:
+                time.sleep(1)
+                con.send(PASS + "\r")
+            else:
+                break
         con.line("export PS1='# '")
         con.sh("true")
         con.sh("set_rw_pool 'boot-pool'")
@@ -303,7 +317,8 @@ def stage_bind(args):
         con.line(f"clevis zfs bind -d 'boot-pool' tang '{cfg}' <<< '{PASS}'; echo BIND-RC=$?")
         i, m = con.expect([r"Do you wish to trust these keys\? \[ynYN\]", r"BIND-RC=(\d+)"], 120)
         if i == 0:
-            con.send("y")
+            time.sleep(1)
+            con.send("y\r")
             _, m = con.expect([r"BIND-RC=(\d+)"], 120)
         if m.group(1) != "0":
             raise Fail("clevis zfs bind failed")

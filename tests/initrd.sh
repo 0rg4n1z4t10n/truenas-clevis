@@ -52,6 +52,14 @@ function ::mkinitrd {
 	printf '%s\n' '/scripts/local-bottom/zfs "$@"' '[ -e /conf/param.conf ] && . /conf/param.conf' > "${M}/scripts/local-bottom/ORDER"
 	echo 'original' > "${M}/etc/marker"
 	(cd "${E}" && find . -mindepth 1 | cpio -o -H newc --quiet) > "${OUT}"
+	if [ "${COMP}" = 'zstd2' ]
+	then
+		# A second early archive, as TrueNAS has (one per CPU vendor).
+		rm -Rf "${E}" && mkdir -p "${E}/kernel/x86/microcode"
+		head -c 3000 /dev/urandom > "${E}/kernel/x86/microcode/AuthenticAMD.bin"
+		(cd "${E}" && find . -mindepth 1 | cpio -o -H newc --quiet) >> "${OUT}"
+		COMP=zstd
+	fi
 	case "${COMP}" in
 		zstd) (cd "${M}" && find . -mindepth 1 | cpio -o -H newc --quiet | zstd -q -19) >> "${OUT}" ;;
 		gzip) (cd "${M}" && find . -mindepth 1 | cpio -o -H newc --quiet | gzip -9) >> "${OUT}" ;;
@@ -127,6 +135,11 @@ if bash "${ROOT}/zfsbootmenu/hooks/boot-sel.d/10-patch-initrd.sh" 2>/dev/null; t
 [ ! -e /run/zbm/initrd.src ] || ::fail 'stale initrd.src left behind'
 if "${T}/zbm/bin/kexec" -l kernel "--initrd=${T}/be/boot/initrd.img-6.12" 2>/dev/null; then ::fail 'kexec booted without a patched initrd'; fi
 printf 'good-key' > /run/zfs/boot-pool.key
+
+::step 'two early microcode archives before the main one (TrueNAS 25.10)'
+::mkinitrd "${T}/be/boot/initrd.img-6.12" zstd2
+bash "${ROOT}/zfsbootmenu/hooks/boot-sel.d/10-patch-initrd.sh"
+[ -s /run/zbm/initrd.cpio ] || ::fail 'initrd with two early archives not patched'
 
 ::step 'gzip main archive'
 ::mkinitrd "${T}/be/boot/initrd.img-6.12" gzip

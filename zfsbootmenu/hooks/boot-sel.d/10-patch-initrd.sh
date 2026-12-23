@@ -32,21 +32,25 @@ INITRD="${ZBM_SELECTED_MOUNTPOINT}${ZBM_SELECTED_INITRAMFS}"
 [ -s "${INITRD}" ] || { echo "No initrd at ${INITRD}" 1>&2; exit 1; }
 
 # Offset of the main (compressed) archive: after the early uncompressed cpio
-# (CPU microcode), if there is one.
+# archives (CPU microcode, one per vendor), if there are any.
+function ::byte {
+	dd if="${INITRD}" bs=1 skip="${1}" count="${2}" status=none | od -An -tx1 | tr -d ' \n'
+}
+
 OFF=0
-if [ "$(head -c 6 "${INITRD}")" = '070701' ]
-then
-	BLOCKS="$(cpio -t < "${INITRD}" 2>&1 >/dev/null | awk '$2 == "blocks" { print $1; }')"
-	[ -n "${BLOCKS}" ] || { echo "Cannot size the early cpio of ${INITRD}" 1>&2; exit 1; }
-	OFF="$((BLOCKS * 512))"
+while [ "$(::byte "${OFF}" 6)" = '303730373031' ]
+do
+	BLOCKS="$(tail -c "+$((OFF + 1))" "${INITRD}" | cpio -t 2>&1 >/dev/null | awk '$2 == "blocks" { print $1; }')"
+	[ -n "${BLOCKS}" ] && [ "${BLOCKS}" -gt 0 ] || { echo "Cannot size the early cpio at ${OFF} in ${INITRD}" 1>&2; exit 1; }
+	OFF="$((OFF + BLOCKS * 512))"
 	# Skip the zero padding between the archives.
-	while [ "$(dd if="${INITRD}" bs=1 skip="${OFF}" count=1 status=none | od -An -tx1 | tr -d ' ')" = '00' ]
+	while [ "$(::byte "${OFF}" 1)" = '00' ]
 	do
 		OFF="$((OFF + 1))"
 	done
-fi
+done
 
-MAGIC="$(dd if="${INITRD}" bs=1 skip="${OFF}" count=4 status=none | od -An -tx1 | tr -d ' ')"
+MAGIC="$(::byte "${OFF}" 4)"
 case "${MAGIC}" in
 	28b52ffd)
 		DECOMP='zstd -dcq'
