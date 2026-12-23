@@ -90,6 +90,65 @@ jobs:
       - name: Apply the make.sh edits to install.py
         run: tests/installer-patch.sh "${RUNNER_TEMP}/iso/root/usr/lib/python3/dist-packages/truenas_installer/install.py"
 
+  e2e:
+    name: End to end on TrueNAS ${{ matrix.version }} in QEMU
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: 25.10.10
+            iso: https://download.sys.truenas.net/TrueNAS-SCALE-Goldeye/25.10.10/TrueNAS-SCALE-25.10.10.iso
+          - version: 27.0.1
+            iso: https://iso.sys.truenas.net/TrueNAS-27/27.0.1/TrueNAS-27.0.1.iso
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install QEMU, OVMF and Tang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils ovmf tang socat curl \
+            libarchive-tools squashfs-tools
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/iso/*.iso
+          key: truenas-iso-${{ matrix.version }}
+
+      - name: Download and unpack the ISO
+        run: tests/iso.sh "${{ matrix.iso }}" "${RUNNER_TEMP}/iso"
+
+      - name: Build the EFI with a serial console
+        run: |
+          make -C zfsbootmenu build ZBM_EXTRA="-e '.Kernel.CommandLine += \" console=tty0 console=ttyS0,115200n8\"'"
+
+      - name: Run
+        run: |
+          python3 tests/e2e.py \
+            --iso "${RUNNER_TEMP}"/iso/*.iso \
+            --kernel "${RUNNER_TEMP}/iso/iso/vmlinuz" \
+            --initrd "${RUNNER_TEMP}/iso/iso/initrd.img" \
+            --efi zfsbootmenu/build/vmlinuz.EFI \
+            --make-sh docs/make.sh \
+            --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd \
+            --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd \
+            --work "${RUNNER_TEMP}/e2e"
+
+      - name: Keep the serial logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: e2e-${{ matrix.version }}-logs
+          path: |
+            ${{ runner.temp }}/e2e/*.log
+          if-no-files-found: ignore
+
   efi:
     name: Build ZFSBootMenu EFI
     runs-on: ubuntu-latest
@@ -119,7 +178,7 @@ jobs:
   release:
     name: Release
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    needs: [lint, zfs, installer, efi]
+    needs: [lint, zfs, installer, efi, e2e]
     runs-on: ubuntu-latest
     permissions:
       contents: write
