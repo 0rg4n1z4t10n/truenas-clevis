@@ -42,4 +42,6 @@ dracut.conf.d/%.conf:
 	curl -fLO --output-dir '$(dir $@)' 'https://github.com/zbm-dev/zfsbootmenu/raw/$(REF)/etc/zfsbootmenu/$@'
 
 build/vmlinuz.EFI: dracut.conf.d/common.conf dracut.conf.d/omit-drivers.conf dracut.conf.d/recovery.conf dracut.conf.d/zfsbootmenu.conf zbm-builder.sh src/jose.tar.gz src/clevis.tar.gz
-	./zbm-builder.sh $(foreach _,$(notdir $(wildcard ../clevis/zfs/*)),-O '--volume=../clevis/zfs/$_:/usr/bin/clevis-zfs-$_:ro') -O '--volume=$(CURDIR)/src:/src:ro' -i 'ghcr.io/zbm-dev/zbm-builder:$(TAG)@$(DIGEST)' -- -p 'clevis' -p 'dialog' $(ZBM_EXTRA)
+	# The builder installs packages from Void's mirrors, which sometimes miss a
+	# file for a while: try three times.
+	for TRY in 1 2 3; do ./zbm-builder.sh $(foreach _,$(notdir $(wildcard ../clevis/zfs/*)),-O '--volume=../clevis/zfs/$_:/usr/bin/clevis-zfs-$_:ro') -O '--volume=$(CURDIR)/src:/src:ro' -i 'ghcr.io/zbm-dev/zbm-builder:$(TAG)@$(DIGEST)' -- -p 'clevis' -p 'dialog' $(ZBM_EXTRA) && exit 0; echo "zbm-builder failed (try $$TRY of 3)" 1>&2; sleep 60; done; exit 1
