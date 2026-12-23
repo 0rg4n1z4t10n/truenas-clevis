@@ -48,7 +48,9 @@ Each slot is tried for at most 15 seconds at boot (`CLEVIS_ZFS_TIMEOUT`), so an 
 
 ## Tang servers with keys in secure elements
 
-The EFI carries `clevis` and `jose` from [0rg4n1z4t10n/clevis](https://github.com/0rg4n1z4t10n/clevis) and [0rg4n1z4t10n/jose](https://github.com/0rg4n1z4t10n/jose) (branch `t0rr3sp3dr0/i-159`, see [latchset/tang#159](https://github.com/latchset/tang/issues/159)). New Tang bindings use `ECDH-ES+A256KW`, and decryption also accepts a server that returns the recovered point with Y flipped, which is what a server whose key lives in a Secure Enclave, a KMS or an HSM (ECDH with X only) may do. Bindings made with other clevis versions (`ECDH-ES`) keep working with ordinary Tang servers; to use them with such a server, bind a new slot and unbind the old one.
+A Tang server whose key lives in a Secure Enclave, a KMS or an HSM only gets the X coordinate from ECDH, so it may answer with the wrong Y ([latchset/tang#159](https://github.com/latchset/tang/issues/159)). The EFI carries `clevis` from [0rg4n1z4t10n/clevis](https://github.com/0rg4n1z4t10n/clevis) (branch `i-159-verified-candidates`), which tries both and uses the one that the binding's authentication tag confirms. Bindings themselves are the standard `ECDH-ES` ones: those made before, or with any other clevis, work with such a server too, and bindings made here can be read by any other clevis when the server's Y is right. Bindings made with v0.0.6 (`ECDH-ES+A256KW`) keep working.
+
+Why it is done this way, what else was tried, and the tests behind it: [docs/decisions/0001-tang-159-flipped-y.md](docs/decisions/0001-tang-159-flipped-y.md).
 
 ## Upgrades
 

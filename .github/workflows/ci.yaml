@@ -63,19 +63,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             zfsutils-linux tang socat curl lsof \
             meson ninja-build gcc pkg-config \
-            libjansson-dev libssl-dev zlib1g-dev \
+            jose libjose-dev libjansson-dev libssl-dev \
             cryptsetup-bin libcryptsetup-dev luksmeta libluksmeta-dev jq keyutils
           sudo modprobe zfs
           sudo zfs version
 
-      - name: Build the jose and clevis that go into the EFI
+      - name: Build the clevis that goes into the EFI
         run: tests/build-clevis.sh "${RUNNER_TEMP}/clevis"
 
       - name: Test
         run: |
           sudo env \
             PATH="${RUNNER_TEMP}/clevis/usr/bin:${PATH}" \
-            LD_LIBRARY_PATH="${RUNNER_TEMP}/clevis/usr/lib" \
             TANGD=/usr/libexec/tangd \
             TANGD_KEYGEN=/usr/libexec/tangd-keygen \
             tests/zfs.sh

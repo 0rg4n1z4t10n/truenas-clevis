@@ -2,7 +2,7 @@
 
 # Integration test for `clevis zfs` against real ZFS and real Tang servers.
 #
-# Needs root, ZFS, the patched jose and clevis on PATH, tangd, socat and
+# Needs root, ZFS, the patched clevis and any jose on PATH, tangd, socat and
 # python3. Starts its own servers on 127.0.0.1:
 #   TANG_A  plain Tang
 #   TANG_B  plain Tang (second key set, used for sss)
@@ -98,9 +98,14 @@ do
 done
 export PATH="${TMP}/bin:${PATH}"
 
-::step 'patched jose and clevis are in use'
-jose jwk pub --help 2>&1 | grep -q -- '--flip' || ::fail 'jose has no --flip (stock jose on PATH?)'
-grep -q -- '--flip' "$(command -v clevis-decrypt-tang)" || ::fail 'stock clevis-decrypt-tang on PATH'
+::step 'patched clevis and stock jose are in use'
+if jose jwk pub --help 2>&1 | grep -q -- '--flip'; then ::fail 'patched jose on PATH: this must pass with a stock one'; fi
+grep -q 'negate tmp' "$(command -v clevis-decrypt-tang)" || ::fail 'stock clevis-decrypt-tang on PATH'
+
+# Prints the "alg" of the JWE in slot $1.
+function ::alg {
+	::prop "cur:slt_${1}_jwe_prt_00" | cut -d. -f1 | jose b64 dec -i- | jose fmt -j- -g alg -u-
+}
 
 ::step 'start Tang servers'
 ::tang "${PORT_A}"
@@ -170,8 +175,7 @@ rm -f "/run/zfs/${POOL}.key"
 ::step 'bind slot 01 through a server that flips Y (HSM-backed Tang)'
 clevis zfs bind -d "${POOL}" tang "${TANG_F}" <<< "${PASS}"
 [ "$(::slots)" = '2' ] || ::fail "expected 2 slots, got $(::slots)"
-grep -q 'ECDH-ES+A256KW' <(::prop cur:slt_01_jwe_prt_00 | cut -d. -f1 | jose b64 dec -i-) \
-	|| ::fail 'new binding does not use key wrapping'
+[ "$(::alg 01)" = 'ECDH-ES' ] || ::fail "new binding uses $(::alg 01), which other clevis versions may not read"
 ::lock
 clevis zfs unlock -d "${POOL}" -s 01
 ::unlocked || ::fail 'unlock through the flipping server failed'
@@ -277,6 +281,28 @@ function ::raw_slot {
 		clevis::zfs::set_dev_cur_gat "${POOL}"
 	) || ::fail 'raw slot write failed'
 }
+
+::step 'bindings made with v0.0.6 (key wrapping) unlock through both servers'
+sed 's/"alg":"ECDH-ES"/"alg":"ECDH-ES+A256KW"/' "$(command -v clevis-encrypt-tang)" > "${TMP}/encrypt-v0.0.6"
+chmod +x "${TMP}/encrypt-v0.0.6"
+for CFG in "${TANG_A}" "${TANG_F}"
+do
+	::raw_slot 01 tang "${CFG}" "$(printf '%s' "${PASS}" | "${TMP}/encrypt-v0.0.6" "${CFG}")"
+	[ "$(::alg 01)" = 'ECDH-ES+A256KW' ] || ::fail "v0.0.6 slot uses $(::alg 01)"
+	::lock
+	clevis zfs unlock -d "${POOL}" -s 01
+	::unlocked || ::fail 'a v0.0.6 binding does not unlock'
+done
+
+::step 'sss that needs a flipped server, a plain one and a nested sss'
+NESTED="{\"t\":3,\"pins\":{\"tang\":[${TANG_F},${TANG_B}],\"sss\":{\"t\":1,\"pins\":{\"tang\":[${TANG_F}]}}}}"
+::raw_slot 01 sss "${NESTED}" "$(printf '%s' "${PASS}" | clevis encrypt sss "${NESTED}")"
+for _ in 1 2 3 4 5
+do
+	::lock
+	clevis zfs unlock -d "${POOL}" -s 01
+	::unlocked || ::fail 'nested sss does not unlock'
+done
 
 ::step 'review 2: dump and unlock skip a slot whose key is wrong'
 BAD="$(printf 'typo-typo' | clevis encrypt tang "${TANG_A}")"

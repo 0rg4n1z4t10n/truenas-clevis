@@ -8,7 +8,7 @@ Follows the README with a real TrueNAS installer ISO:
 2. Boot the disk: ZFSBootMenu asks for the boot-pool passphrase. Open the
    recovery shell, `set_rw_pool boot-pool`, `clevis zfs bind` to a Tang
    server that returns Y flipped (an HSM-backed Tang, latchset/tang#159,
-   which only the patched clevis/jose can use), reboot.
+   which only the patched clevis can use), reboot.
 3. Boot the disk: no prompt; ZFSBootMenu unlocks boot-pool through Tang,
    patches the TrueNAS initrd and kexecs it; TrueNAS must come up and serve
    its web UI.
@@ -324,7 +324,7 @@ def stage_bind(args):
         con.line("export PS1='# '")
         con.sh("true")
         con.sh("set_rw_pool 'boot-pool'")
-        con.sh("jose jwk pub --help 2>&1 | grep -q -- --flip")  # patched jose in the EFI
+        con.sh("grep -q 'negate tmp' /usr/bin/clevis-decrypt-tang")  # patched clevis in the EFI
         cfg = f'{{"url":"http://{HOST}:{FLIP_PORT}"}}'
         con.line(f"clevis zfs bind -d 'boot-pool' tang '{cfg}' <<< '{PASS}'; echo BIND-RC=$?")
         i, m = con.expect([r"Do you wish to trust these keys\? \[ynYN\]", r"BIND-RC=(\d+)"], 120)
@@ -335,6 +335,8 @@ def stage_bind(args):
         if m.group(1) != "0":
             raise Fail("clevis zfs bind failed")
         con.sh("clevis zfs list", ok=False)
+        con.sh("zfs get -H -o value io.github.latchset.clevis:cur:slt_00_jwe_prt_00 boot-pool "
+               "| cut -d. -f1 | jose b64 dec -i- | grep -q '\"alg\":\"ECDH-ES\"'")
         con.sh("zfs get -H -o value -s local io.github.latchset.clevis:cur:slts boot-pool | grep -qx 1")
         # Make TrueNAS log to the serial console too, so failures can be read.
         con.sh("for D in $(zfs get -H -o name -s local -r org.zfsbootmenu:active boot-pool/ROOT); do "

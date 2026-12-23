@@ -1,0 +1,42 @@
+#!/bin/bash -e
+
+# Runs inside the zbm-builder container before the EFI is generated (rc.d,
+# not rc.pre.d: build-init.sh only sets BUILDROOT after running rc.pre.d).
+#
+# The image installs Void's clevis and jose (-p clevis). That clevis cannot
+# decrypt when a Tang server answers with the wrong Y, as one whose exchange
+# key lives in a secure element may (latchset/tang#159), so build the patched
+# clevis from the sources fetched by the Makefile and install it over the
+# packaged one. jose stays Void's.
+
+SRC='/src'
+
+xbps-install -y \
+	gcc \
+	jansson-devel \
+	jose-devel \
+	meson \
+	ninja \
+	openssl-devel \
+	pkg-config
+
+B="$(mktemp -d)"
+
+tar -xzf "${SRC}/clevis.tar.gz" --strip-components=1 -C "${B}"
+
+meson setup "${B}/build" "${B}" \
+	--prefix=/usr \
+	--libdir=lib \
+	--buildtype=release \
+	-Duser=root \
+	-Dgroup=root
+meson install -C "${B}/build"
+
+ldconfig
+
+# Fail the build if the packaged scripts are still the ones on PATH.
+cmp "${B}/src/pins/tang/clevis-decrypt-tang" /usr/bin/clevis-decrypt-tang
+cmp "${B}/src/pins/tang/clevis-encrypt-tang" /usr/bin/clevis-encrypt-tang
+grep -q 'negate tmp' /usr/bin/clevis-decrypt-tang
+
+rm -Rf "${B}"
