@@ -9,7 +9,7 @@ function ::usage {
 	echo
 	echo "${SUMMARY}:"
 	echo
-	echo '  -d DEV    The ZFS filesystem or volume on which to perform unlocking'
+	echo '  -d DEV    The ZFS encryption root on which to perform unlocking'
 	echo
 	echo '  -s SLT    The pin slot to use'
 	echo
@@ -23,15 +23,6 @@ then
 fi
 
 . clevis-zfs-lib
-
-function ::unlock {
-	local DEV="${1}"
-	local SLT="${2}"
-
-	local JWE="$(clevis::zfs::get_dev_slt_jwe "${DEV}" "${SLT}")"
-
-	echo -n "${JWE}" | clevis decrypt | zfs load-key -L 'prompt' "${DEV}"
-}
 
 while getopts 'd:s:' 'OPT'
 do
@@ -48,47 +39,62 @@ do
 	esac
 done
 
-if [ -n "${DEV}" ]
+if [ -n "${SLT}" ] && ! SLT="$(clevis::zfs::chk_slt "${SLT}")"
 then
-	DEVS="${DEV}"
-else
-	DEVS="$(clevis::zfs::get_devs)"
+	echo "INVALID clevis-zfs SLOT: ${SLT}" >&2
+	exit 1
 fi
 
-for DEV in ${DEVS}
-do
-	KST="$(clevis::zfs::get_dev_kst "${DEV}")"
+function ::unlock {
+	local DEV="${1}"
 
-	if [ "${KST}" != 'unavailable' ]
-	then
-		continue
-	fi
+	local SLTS I CUR KEY
+
+	clevis::zfs::use_dev_src "${DEV}" || return 1
 
 	if [ -n "${SLT}" ]
 	then
-		::unlock "${DEV}" "${SLT}" || true
+		SLTS="${SLT}"
 	else
-		SLTS="$(clevis::zfs::get_dev_slts "${DEV}")"
-
-		for (( I=0; I<SLTS; I++ ))
-		do
-			SLT="$(printf '%02x' "${I}")"
-
-			if ::unlock "${DEV}" "${SLT}"
-			then
-				break
-			fi
-
-			true
-		done
+		SLTS="$(clevis::zfs::get_dev_slts "${DEV}")" || return 1
+		SLTS="$(for (( I=0; I<SLTS; I++ )); do printf '%02x\n' "${I}"; done)"
 	fi
 
-	KST="$(clevis::zfs::get_dev_kst "${DEV}")"
+	for CUR in ${SLTS}
+	do
+		if KEY="$(clevis::zfs::get_dev_slt_key "${DEV}" "${CUR}")" \
+			&& printf '%s' "${KEY}" | zfs load-key -L 'prompt' "${DEV}"
+		then
+			return 0
+		fi
+	done
 
-	if [ "${KST}" != 'available' ]
+	return 1
+}
+
+if [ -n "${DEV}" ]
+then
+	DEVS="${DEV}"
+elif ! DEVS="$(clevis::zfs::get_devs)"
+then
+	echo 'FAILED TO LIST ZFS ENCRYPTION ROOTS' >&2
+	exit 1
+fi
+
+ERR=''
+
+for DEV in ${DEVS}
+do
+	if [ "$(clevis::zfs::get_dev_kst "${DEV}")" != 'unavailable' ]
+	then
+		continue
+	fi
+
+	::unlock "${DEV}" || true
+
+	if [ "$(clevis::zfs::get_dev_kst "${DEV}")" != 'available' ]
 	then
 		ERR="${DEV} ${ERR}"
-		continue
 	fi
 done
 

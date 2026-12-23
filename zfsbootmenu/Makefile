@@ -7,7 +7,7 @@ ZBM_EXTRA ?=
 
 # Patched jose and clevis (latchset/tang#159), built into the EFI image.
 JOSE_REPO ?= https://github.com/0rg4n1z4t10n/jose
-JOSE_REF ?= db0c9a226174d0ff2fd4c1d2f94e884acb27bdfd
+JOSE_REF ?= 7b530be3e3c1a6f321e5e8f3184ad90858f28a05
 CLEVIS_REPO ?= https://github.com/0rg4n1z4t10n/clevis
 CLEVIS_REF ?= 4a2a5f7205c426f508fef30b9a2a8b1515eae321
 

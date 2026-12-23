@@ -1,0 +1,58 @@
+#!/bin/bash -e
+
+SUMMARY='Restores the bindings of a ZFS filesystem or volume after an interrupted change'
+
+function ::usage {
+	exec 1>&2
+	echo
+	echo 'Usage: clevis zfs repair -d DEV'
+	echo
+	echo "${SUMMARY}:"
+	echo
+	echo '  -d DEV    The ZFS encryption root to repair'
+	echo
+	exit 2
+}
+
+function ::fail {
+	echo "${*}" >&2
+	exit 1
+}
+
+if [ "${#}" -eq 1 ] && [ "${1}" = '--summary' ]
+then
+	echo "${SUMMARY}"
+	exit 0
+fi
+
+. clevis-zfs-lib
+
+while getopts 'd:' 'OPT'
+do
+	case "${OPT}" in
+		d)
+			DEV="${OPTARG}"
+			;;
+		*)
+			::usage
+			;;
+	esac
+done
+
+if [ -z "${DEV}" ]
+then
+	::usage
+fi
+
+if clevis::zfs::tst_dev_cur "${DEV}"
+then
+	echo "clevis-zfs METADATA IS CONSISTENT, NOTHING TO DO: ${DEV}"
+	exit 0
+fi
+
+if ! clevis::zfs::rec_dev "${DEV}"
+then
+	::fail "clevis-zfs RESTORE FROM BACKUP FAILED: ${DEV}"
+fi
+
+echo "clevis-zfs BINDINGS RESTORED FROM BACKUP: ${DEV}"

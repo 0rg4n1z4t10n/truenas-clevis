@@ -9,11 +9,16 @@ function ::usage {
 	echo
 	echo "${SUMMARY}:"
 	echo
-	echo '  -d DEV    The ZFS filesystem or volume on which to perform pin unbinding'
+	echo '  -d DEV    The ZFS encryption root on which to perform pin unbinding'
 	echo
 	echo '  -s SLT    The pin slot to use'
 	echo
 	exit 2
+}
+
+function ::fail {
+	echo "${*}" >&2
+	exit 1
 }
 
 if [ "${#}" -eq 1 ] && [ "${1}" = '--summary' ]
@@ -39,60 +44,57 @@ do
 	esac
 done
 
-if [ -z "${DEV}" ]
+if [ -z "${DEV}" ] || [ -z "${SLT}" ]
 then
 	::usage
 fi
 
-if [ -z "${SLT}" ]
+if ! SLT="$(clevis::zfs::chk_slt "${SLT}")"
 then
-	::usage
+	::fail "INVALID clevis-zfs SLOT: ${SLT}"
 fi
 
-if ! VER="$(clevis::zfs::get_dev_ver "${DEV}")"
+if ! clevis::zfs::get_dev_ver "${DEV}" > /dev/null
 then
-	echo -e "FAILED TO RETRIEVE clevis-zfs SCHEMA VERSION: ${DEV}"
-	exit 1
+	::fail "FAILED TO RETRIEVE clevis-zfs SCHEMA VERSION: ${DEV}"
 fi
 
 if ! clevis::zfs::tst_dev_cur "${DEV}"
 then
-	echo -e "clevis-zfs METADATA IS INCONSISTENT: ${DEV}"
-	exit 1
+	::fail "clevis-zfs METADATA IS INCONSISTENT (run clevis zfs repair): ${DEV}"
 fi
 
 if ! SLTS="$(clevis::zfs::get_dev_slts "${DEV}")"
 then
-	echo -e "FAILED TO RETRIEVE clevis-zfs SLOT COUNT: ${DEV}"
-	exit 1
+	::fail "FAILED TO RETRIEVE clevis-zfs SLOT COUNT: ${DEV}"
 fi
 
-if ! B10="$((16#${SLT}))" || ! SLT="$(printf '%02x' "${B10}")" || [ "${B10}" -ge "${SLTS}" ]
+if [ "$((16#${SLT}))" -ge "${SLTS}" ]
 then
-	echo -e "clevis-zfs SLOT NOT FOUND: ${SLT}"
-	exit 1
+	::fail "clevis-zfs SLOT NOT FOUND: ${SLT}"
 fi
 
 if ! clevis::zfs::bak_dev "${DEV}"
 then
-	echo -e "clevis-zfs METADATA BACKUP FAILED: ${DEV}"
-	exit 1
+	::fail "clevis-zfs METADATA BACKUP FAILED: ${DEV}"
 fi
 
 if ! clevis::zfs::set_dev_cur_tag "${DEV}"
 then
-	echo -e "clevis-zfs METADATA LOCK FAILED: ${DEV}"
-	exit 1
+	::fail "clevis-zfs METADATA LOCK FAILED: ${DEV}"
 fi
 
 if ! clevis::zfs::del_dev_slt "${DEV}" "${SLT}"
 then
-	echo -e "clevis-zfs SLOT DEALLOCATION FAILED: ${DEV}"
-	exit 1
+	if clevis::zfs::rec_dev "${DEV}"
+	then
+		::fail "clevis-zfs SLOT DEALLOCATION FAILED, PREVIOUS BINDINGS RESTORED: ${DEV}"
+	fi
+
+	::fail "clevis-zfs SLOT DEALLOCATION FAILED AND RESTORE FAILED (run clevis zfs repair): ${DEV}"
 fi
 
 if ! clevis::zfs::set_dev_cur_gat "${DEV}"
 then
-	echo -e "clevis-zfs METADATA UNLOCK FAILED: ${DEV}"
-	exit 1
+	::fail "clevis-zfs METADATA UNLOCK FAILED: ${DEV}"
 fi

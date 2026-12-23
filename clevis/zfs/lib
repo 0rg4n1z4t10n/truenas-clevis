@@ -1,273 +1,323 @@
 #!/bin/bash -e
 
+# Library for the clevis-zfs-* commands. Sourced, never run.
+#
+# Bindings live in ZFS user properties of the encryption root:
+#
+#   io.github.latchset.clevis:cur:ver               schema version (1)
+#   io.github.latchset.clevis:cur:slts              number of slots
+#   io.github.latchset.clevis:cur:slt_XX_pin        pin of slot XX (hex)
+#   io.github.latchset.clevis:cur:slt_XX_cfg_prts   number of CFG parts
+#   io.github.latchset.clevis:cur:slt_XX_cfg_prt_YY CFG part YY
+#   io.github.latchset.clevis:cur:slt_XX_jwe_prts   number of JWE parts
+#   io.github.latchset.clevis:cur:slt_XX_jwe_prt_YY JWE part YY
+#   io.github.latchset.clevis:bak:*                 copy of cur:* taken
+#                                                   before each change
+#   io.github.latchset.clevis:dat:{cur,bak}_{tag,gat}
+#                                                   write markers: tag is set
+#                                                   before a change, gat (a
+#                                                   copy of tag) after it, so
+#                                                   tag != gat means the
+#                                                   change was interrupted
+#
+# Bash ignores `set -e` inside functions that are called from a condition
+# (`if ! f`), which is how the commands call these. So every function here
+# checks each step itself and returns non-zero on the first failure.
+
 if [ "${#}" -eq 1 ] && [ "${1}" = '--summary' ]
 then
 	exit 2
 fi
 
+CLEVIS_ZFS_NS='io.github.latchset.clevis'
+
+# The kernel refuses user property values of ZAP_MAXVALUELEN (8192) bytes or
+# more, so a part holds at most 8191.
+CLEVIS_ZFS_CAP='8191'
+
+# Upper bound on one decryption, so an unreachable or silent server cannot
+# hold up boot.
+CLEVIS_ZFS_TIMEOUT="${CLEVIS_ZFS_TIMEOUT:-15}"
+
+# Section the slot readers use: cur, or bak when cur is inconsistent.
+CLEVIS_ZFS_SRC='cur'
+
+function clevis::zfs::get_prop {
+	local DEV="${1}"
+	local KEY="${2}"
+
+	local VAL
+	VAL="$(zfs get -H -o 'value' -s 'local' "${CLEVIS_ZFS_NS}:${KEY}" "${DEV}")" || return 1
+
+	if [ "${VAL}" != '-' ]
+	then
+		printf '%s\n' "${VAL}"
+	fi
+}
+
+function clevis::zfs::set_prop {
+	local DEV="${1}"
+	local KEY="${2}"
+	local VAL="${3}"
+
+	zfs set "${CLEVIS_ZFS_NS}:${KEY}=${VAL}" "${DEV}" || return 1
+
+	# Read the value back rather than trusting the exit status alone.
+	[ "$(clevis::zfs::get_prop "${DEV}" "${KEY}")" = "${VAL}" ] || return 1
+}
+
+function clevis::zfs::del_prop {
+	local DEV="${1}"
+	local KEY="${2}"
+
+	zfs inherit "${CLEVIS_ZFS_NS}:${KEY}" "${DEV}" || return 1
+}
+
+function clevis::zfs::get_keys {
+	local DEV="${1}"
+	local SEC="${2}"
+
+	local KEYS
+	KEYS="$(zfs get -H -o 'property' -s 'local' 'all' "${DEV}")" || return 1
+	awk -v "pre=${CLEVIS_ZFS_NS}:${SEC}:" 'index($1, pre) == 1 { print substr($1, length(pre) + 1); }' <<< "${KEYS}"
+}
+
+function clevis::zfs::new_tag {
+	od -An -tx8 -N8 /dev/urandom | tr -d ' \n'
+}
+
+function clevis::zfs::chk_slt {
+	# Normalizes a slot given by the user to two hex digits.
+	local SLT="${1}"
+
+	[[ "${SLT}" =~ ^[0-9A-Fa-f]{1,2}$ ]] || return 1
+	printf '%02x\n' "$((16#${SLT}))"
+}
+
 function clevis::zfs::get_devs {
 	local DEVS
-	DEVS="$(zfs get -H -o 'name,value' 'encryptionroot' 2>/dev/null)"
-	DEVS="$(awk '$1 == $2 { print $2; };' <<< "${DEVS}")"
-
-	echo "${DEVS}"
+	DEVS="$(zfs get -H -o 'name,value' 'encryptionroot')" || return 1
+	awk '$1 == $2 { print $2; };' <<< "${DEVS}"
 }
 
 function clevis::zfs::get_dev_kst {
 	local DEV="${1}"
 
 	local KST
-	KST="$(zfs get -H -o 'value' 'keystatus' "${DEV}" 2>/dev/null)"
-	KST="$(awk '!/^-$/;' <<< "${KST}")"
-
-	echo "${KST}"
+	KST="$(zfs get -H -o 'value' 'keystatus' "${DEV}")" || return 1
+	awk '!/^-$/;' <<< "${KST}"
 }
 
-function clevis::zfs::get_dev_bak_tag {
+function clevis::zfs::key_file {
+	# Where dump writes the key of DEV. The installer sets
+	# keylocation=file:///run/zfs/boot-pool.key; a nested encryption root
+	# such as tank/secure maps to /run/zfs/tank:secure.key.
 	local DEV="${1}"
 
-	local TAG
-	TAG="$(zfs get -H -o 'value' -s 'local' "io.github.latchset.clevis:dat:bak_tag" "${DEV}" 2>/dev/null)"
-	TAG="$(awk '!/^-$/;' <<< "${TAG}")"
-
-	echo "${TAG}"
+	printf '/run/zfs/%s.key\n' "${DEV//\//:}"
 }
 
-function clevis::zfs::get_dev_bak_gat {
+function clevis::zfs::tst_key {
+	# Succeeds if the key on stdin unlocks DEV. Dry run: nothing is loaded.
 	local DEV="${1}"
 
-	local GAT
-	GAT="$(zfs get -H -o 'value' -s 'local' "io.github.latchset.clevis:dat:bak_gat" "${DEV}" 2>/dev/null)"
-	GAT="$(awk '!/^-$/;' <<< "${GAT}")"
-
-	echo "${GAT}"
+	zfs load-key -n -L 'prompt' "${DEV}" > /dev/null 2>&1
 }
 
-function clevis::zfs::set_dev_bak_tag {
-	local DEV="${1}"
-
-	local TAG="$(printf '%04x' "${RANDOM}")"
-
-	zfs set "io.github.latchset.clevis:dat:bak_tag=${TAG}" "${DEV}"
+function clevis::zfs::decrypt {
+	# Decrypts the JWE on stdin, giving up after CLEVIS_ZFS_TIMEOUT seconds.
+	timeout "${CLEVIS_ZFS_TIMEOUT}" clevis decrypt
 }
 
-function clevis::zfs::set_dev_bak_gat {
+function clevis::zfs::get_dev_dat {
 	local DEV="${1}"
+	local KEY="${2}"
 
-	local GAT="$(clevis::zfs::get_dev_bak_tag "${DEV}")"
+	clevis::zfs::get_prop "${DEV}" "dat:${KEY}"
+}
 
-	zfs set "io.github.latchset.clevis:dat:bak_gat=${GAT}" "${DEV}"
+function clevis::zfs::tst_dev_sec {
+	# Succeeds if the last change to section SEC (cur or bak) completed.
+	local DEV="${1}"
+	local SEC="${2}"
+
+	local TAG GAT
+	TAG="$(clevis::zfs::get_dev_dat "${DEV}" "${SEC}_tag")" || return 1
+	GAT="$(clevis::zfs::get_dev_dat "${DEV}" "${SEC}_gat")" || return 1
+
+	[ "${TAG}" = "${GAT}" ]
+}
+
+function clevis::zfs::tst_dev_cur {
+	clevis::zfs::tst_dev_sec "${1}" 'cur'
 }
 
 function clevis::zfs::tst_dev_bak {
 	local DEV="${1}"
 
-	local TAG="$(clevis::zfs::get_dev_bak_tag "${DEV}")"
-	local GAT="$(clevis::zfs::get_dev_bak_gat "${DEV}")"
+	local TAG
+	TAG="$(clevis::zfs::get_dev_dat "${DEV}" 'bak_tag')" || return 1
+	[ -n "${TAG}" ] || return 1
 
-	[ -n "${TAG}" ] && [ "${TAG}" = "${GAT}" ]
+	clevis::zfs::tst_dev_sec "${DEV}" 'bak'
 }
 
-function clevis::zfs::get_dev_cur_tag {
+function clevis::zfs::set_dev_sec_tag {
 	local DEV="${1}"
+	local SEC="${2}"
+
+	clevis::zfs::set_prop "${DEV}" "dat:${SEC}_tag" "$(clevis::zfs::new_tag)"
+}
+
+function clevis::zfs::set_dev_sec_gat {
+	local DEV="${1}"
+	local SEC="${2}"
 
 	local TAG
-	TAG="$(zfs get -H -o 'value' -s 'local' "io.github.latchset.clevis:dat:cur_tag" "${DEV}" 2>/dev/null)"
-	TAG="$(awk '!/^-$/;' <<< "${TAG}")"
+	TAG="$(clevis::zfs::get_dev_dat "${DEV}" "${SEC}_tag")" || return 1
+	[ -n "${TAG}" ] || return 1
 
-	echo "${TAG}"
-}
-
-function clevis::zfs::get_dev_cur_gat {
-	local DEV="${1}"
-
-	local GAT
-	GAT="$(zfs get -H -o 'value' -s 'local' "io.github.latchset.clevis:dat:cur_gat" "${DEV}" 2>/dev/null)"
-	GAT="$(awk '!/^-$/;' <<< "${GAT}")"
-
-	echo "${GAT}"
+	clevis::zfs::set_prop "${DEV}" "dat:${SEC}_gat" "${TAG}"
 }
 
 function clevis::zfs::set_dev_cur_tag {
-	local DEV="${1}"
-
-	local TAG="$(printf '%04x' "${RANDOM}")"
-
-	zfs set "io.github.latchset.clevis:dat:cur_tag=${TAG}" "${DEV}"
+	clevis::zfs::set_dev_sec_tag "${1}" 'cur'
 }
 
 function clevis::zfs::set_dev_cur_gat {
-	local DEV="${1}"
-
-	local GAT="$(clevis::zfs::get_dev_cur_tag "${DEV}")"
-
-	zfs set "io.github.latchset.clevis:dat:cur_gat=${GAT}" "${DEV}"
+	clevis::zfs::set_dev_sec_gat "${1}" 'cur'
 }
 
-function clevis::zfs::tst_dev_cur {
+function clevis::zfs::cpy_dev_sec {
+	# Replaces section DST with a copy of section SRC.
 	local DEV="${1}"
+	local SRC="${2}"
+	local DST="${3}"
 
-	local TAG="$(clevis::zfs::get_dev_cur_tag "${DEV}")"
-	local GAT="$(clevis::zfs::get_dev_cur_gat "${DEV}")"
+	local KEYS KEY VAL
 
-	[ "${TAG}" = "${GAT}" ]
-}
-
-function clevis::zfs::kab_dev {
-	local DEV="${1}"
-
-	local KEYS
-	KEYS="$(zfs get -H -o 'property' -s 'local' 'all' "${DEV}" 2>/dev/null)"
-	KEYS="$(awk -v "re=^io[.]github[.]latchset[.]clevis:bak:" '$1 ~ re { print $1; };' <<< "${KEYS}")"
-
-	local KEY
+	KEYS="$(clevis::zfs::get_keys "${DEV}" "${DST}")" || return 1
 	for KEY in ${KEYS}
 	do
-		zfs inherit "${KEY}" "${DEV}"
+		clevis::zfs::del_prop "${DEV}" "${DST}:${KEY}" || return 1
+	done
+
+	KEYS="$(clevis::zfs::get_keys "${DEV}" "${SRC}")" || return 1
+	for KEY in ${KEYS}
+	do
+		VAL="$(clevis::zfs::get_prop "${DEV}" "${SRC}:${KEY}")" || return 1
+		clevis::zfs::set_prop "${DEV}" "${DST}:${KEY}" "${VAL}" || return 1
 	done
 }
 
 function clevis::zfs::bak_dev {
+	# Copies cur to bak. Only a consistent cur is backed up.
 	local DEV="${1}"
 
-	clevis::zfs::tst_dev_cur "${DEV}"
-	clevis::zfs::set_dev_bak_tag "${DEV}"
-	clevis::zfs::kab_dev "${DEV}"
-
-	local KEYS
-	KEYS="$(zfs get -H -o 'property' -s 'local' 'all' "${DEV}" 2>/dev/null)"
-	KEYS="$(awk -v "re=^io[.]github[.]latchset[.]clevis:cur:" '$1 ~ re { sub(re, "", $1); print $1; };' <<< "${KEYS}")"
-
-	local KEY
-	for KEY in ${KEYS}
-	do
-		local VAL="$(zfs get -H -o 'value' -s 'local' "io.github.latchset.clevis:cur:${KEY}" "${DEV}" 2>/dev/null)"
-
-		zfs set "io.github.latchset.clevis:bak:${KEY}=${VAL}" "${DEV}"
-	done
-
-	clevis::zfs::set_dev_bak_gat "${DEV}"
-}
-
-function clevis::zfs::cer_dev {
-	local DEV="${1}"
-
-	local KEYS
-	KEYS="$(zfs get -H -o 'property' -s 'local' 'all' "${DEV}" 2>/dev/null)"
-	KEYS="$(awk -v "re=^io[.]github[.]latchset[.]clevis:cur:" '$1 ~ re { print $1; };' <<< "${KEYS}")"
-
-	local KEY
-	for KEY in ${KEYS}
-	do
-		zfs inherit "${KEY}" "${DEV}"
-	done
+	clevis::zfs::tst_dev_cur "${DEV}" || return 1
+	clevis::zfs::set_dev_sec_tag "${DEV}" 'bak' || return 1
+	clevis::zfs::cpy_dev_sec "${DEV}" 'cur' 'bak' || return 1
+	clevis::zfs::set_dev_sec_gat "${DEV}" 'bak' || return 1
 }
 
 function clevis::zfs::rec_dev {
+	# Restores cur from bak, undoing an interrupted change.
 	local DEV="${1}"
 
-	clevis::zfs::tst_dev_bak "${DEV}"
-	clevis::zfs::set_dev_cur_tag "${DEV}"
-	clevis::zfs::cer_dev "${DEV}"
+	clevis::zfs::tst_dev_bak "${DEV}" || return 1
+	clevis::zfs::set_dev_cur_tag "${DEV}" || return 1
+	clevis::zfs::cpy_dev_sec "${DEV}" 'bak' 'cur' || return 1
+	clevis::zfs::set_dev_cur_gat "${DEV}" || return 1
+}
 
-	local KEYS
-	KEYS="$(zfs get -H -o 'property' -s 'local' 'all' "${DEV}" 2>/dev/null)"
-	KEYS="$(awk -v "re=^io[.]github[.]latchset[.]clevis:bak:" '$1 ~ re { sub(re, "", $1); print $1; };' <<< "${KEYS}")"
+function clevis::zfs::use_dev_src {
+	# Picks the section the slot readers use for DEV: cur, or bak if the last
+	# change to cur was interrupted and bak is intact.
+	local DEV="${1}"
 
-	local KEY
-	for KEY in ${KEYS}
-	do
-		local VAL="$(zfs get -H -o 'value' -s 'local' "io.github.latchset.clevis:bak:${KEY}" "${DEV}" 2>/dev/null)"
+	CLEVIS_ZFS_SRC='cur'
 
-		zfs set "io.github.latchset.clevis:cur:${KEY}=${VAL}" "${DEV}"
-	done
+	if clevis::zfs::tst_dev_cur "${DEV}"
+	then
+		return 0
+	fi
 
-	clevis::zfs::set_dev_cur_gat "${DEV}"
+	if clevis::zfs::tst_dev_bak "${DEV}"
+	then
+		echo "clevis-zfs METADATA IS INCONSISTENT, USING BACKUP: ${DEV}" >&2
+		CLEVIS_ZFS_SRC='bak'
+		return 0
+	fi
+
+	return 1
 }
 
 function clevis::zfs::get_dev_ver {
-	local DEV="${1}"
-
-	local VER
-	VER="$(zfs get -H -o 'value' -s 'local' "io.github.latchset.clevis:cur:ver" "${DEV}" 2>/dev/null)"
-	VER="$(awk '!/^-$/;' <<< "${VER}")"
-
-	echo "${VER}"
+	clevis::zfs::get_prop "${1}" "${CLEVIS_ZFS_SRC}:ver"
 }
 
 function clevis::zfs::set_dev_ver {
-	local DEV="${1}"
-
-	local VER='1'
-
-	zfs set "io.github.latchset.clevis:cur:ver=${VER}" "${DEV}"
+	clevis::zfs::set_prop "${1}" 'cur:ver' '1'
 }
 
 function clevis::zfs::get_dev_slts {
 	local DEV="${1}"
 
 	local SLTS
-	SLTS="$(zfs get -H -o 'value' -s 'local' "io.github.latchset.clevis:cur:slts" "${DEV}" 2>/dev/null)"
-	SLTS="$(awk '!/^-?$/; /^-?$/ { print "0"; };' <<< "${SLTS}")"
+	SLTS="$(clevis::zfs::get_prop "${DEV}" "${CLEVIS_ZFS_SRC}:slts")" || return 1
 
-	echo "${SLTS}"
+	[[ "${SLTS:-0}" =~ ^[0-9]+$ ]] || return 1
+	echo "${SLTS:-0}"
 }
 
 function clevis::zfs::new_dev_slt {
 	local DEV="${1}"
 
-	local SLTS="$(clevis::zfs::get_dev_slts "${DEV}")"
-	[ "${SLTS}" -lt 256 ]
+	local SLTS
+	SLTS="$(clevis::zfs::get_dev_slts "${DEV}")" || return 1
+	[ "${SLTS}" -lt 256 ] || return 1
 
-	zfs set "io.github.latchset.clevis:cur:slts=$((SLTS+1))" "${DEV}"
+	clevis::zfs::set_prop "${DEV}" 'cur:slts' "$((SLTS+1))" || return 1
 
-	echo "$(printf '%02x' "${SLTS}")"
+	printf '%02x\n' "${SLTS}"
 }
 
 function clevis::zfs::del_dev_slt {
 	local DEV="${1}"
 	local SLT="${2}"
 
-	local SLTS="$(clevis::zfs::get_dev_slts "${DEV}")"
-	[ "${SLTS}" -gt 0 ]
+	local SLTS
+	SLTS="$(clevis::zfs::get_dev_slts "${DEV}")" || return 1
+	[ "${SLTS}" -gt 0 ] || return 1
+	[ "$((16#${SLT}))" -lt "${SLTS}" ] || return 1
 
-	local I
+	local I CUR_SLT PRV_SLT PIN CFG JWE
 	for (( I="$((16#${SLT}+1))"; I<SLTS; I++ ))
 	do
-		local CUR_SLT="$(printf '%02x' "${I}")"
-		local PRV_SLT="$(printf '%02x' "$((I-1))")"
+		CUR_SLT="$(printf '%02x' "${I}")"
+		PRV_SLT="$(printf '%02x' "$((I-1))")"
 
-		local PIN="$(clevis::zfs::get_dev_slt_pin "${DEV}" "${CUR_SLT}")"
-		clevis::zfs::set_dev_slt_pin "${DEV}" "${PRV_SLT}" "${PIN}"
+		PIN="$(clevis::zfs::get_dev_slt_pin "${DEV}" "${CUR_SLT}")" || return 1
+		clevis::zfs::set_dev_slt_pin "${DEV}" "${PRV_SLT}" "${PIN}" || return 1
 
-		local CFG="$(clevis::zfs::get_dev_slt_cfg "${DEV}" "${CUR_SLT}")"
-		clevis::zfs::set_dev_slt_cfg "${DEV}" "${PRV_SLT}" "${CFG}"
+		CFG="$(clevis::zfs::get_dev_slt_cfg "${DEV}" "${CUR_SLT}")" || return 1
+		clevis::zfs::set_dev_slt_cfg "${DEV}" "${PRV_SLT}" "${CFG}" || return 1
 
-		local JWE="$(clevis::zfs::get_dev_slt_jwe "${DEV}" "${CUR_SLT}")"
-		clevis::zfs::set_dev_slt_jwe "${DEV}" "${PRV_SLT}" "${JWE}"
+		JWE="$(clevis::zfs::get_dev_slt_jwe "${DEV}" "${CUR_SLT}")" || return 1
+		clevis::zfs::set_dev_slt_jwe "${DEV}" "${PRV_SLT}" "${JWE}" || return 1
 	done
 
-	if [ -z "${CUR_SLT}" ]
-	then
-		local CUR_SLT="$(printf '%02x' "$((SLTS-1))")"
-	fi
+	CUR_SLT="$(printf '%02x' "$((SLTS-1))")"
 
-	clevis::zfs::set_dev_slt_pin "${DEV}" "${CUR_SLT}" ''
-	clevis::zfs::set_dev_slt_cfg "${DEV}" "${CUR_SLT}" ''
-	clevis::zfs::set_dev_slt_jwe "${DEV}" "${CUR_SLT}" ''
+	clevis::zfs::set_dev_slt_pin "${DEV}" "${CUR_SLT}" '' || return 1
+	clevis::zfs::set_dev_slt_cfg "${DEV}" "${CUR_SLT}" '' || return 1
+	clevis::zfs::set_dev_slt_jwe "${DEV}" "${CUR_SLT}" '' || return 1
 
-	zfs set "io.github.latchset.clevis:cur:slts=$((SLTS-1))" "${DEV}"
+	clevis::zfs::set_prop "${DEV}" 'cur:slts' "$((SLTS-1))" || return 1
 }
 
 function clevis::zfs::get_dev_slt_pin {
-	local DEV="${1}"
-	local SLT="${2}"
-
-	local PIN
-	PIN="$(zfs get -H -o 'value' -s 'local' "io.github.latchset.clevis:cur:slt_${SLT}_pin" "${DEV}" 2>/dev/null)"
-	PIN="$(awk '!/^-$/;' <<< "${PIN}")"
-
-	echo "${PIN}"
+	clevis::zfs::get_prop "${1}" "${CLEVIS_ZFS_SRC}:slt_${2}_pin"
 }
 
 function clevis::zfs::set_dev_slt_pin {
@@ -277,148 +327,102 @@ function clevis::zfs::set_dev_slt_pin {
 
 	if [ -n "${PIN}" ]
 	then
-		zfs set "io.github.latchset.clevis:cur:slt_${SLT}_pin=${PIN}" "${DEV}"
+		clevis::zfs::set_prop "${DEV}" "cur:slt_${SLT}_pin" "${PIN}"
 	else
-		zfs inherit "io.github.latchset.clevis:cur:slt_${SLT}_pin" "${DEV}"
+		clevis::zfs::del_prop "${DEV}" "cur:slt_${SLT}_pin"
 	fi
 }
 
-function clevis::zfs::get_dev_slt_cfg_prts {
+function clevis::zfs::get_dev_slt_val {
+	# Reads a value split over parts: VAL is cfg or jwe.
 	local DEV="${1}"
 	local SLT="${2}"
+	local VAL="${3}"
+
+	local PRE="${CLEVIS_ZFS_SRC}:slt_${SLT}_${VAL}"
 
 	local PRTS
-	PRTS="$(zfs get -H -o 'value' -s 'local' "io.github.latchset.clevis:cur:slt_${SLT}_cfg_prts" "${DEV}" 2>/dev/null)"
-	PRTS="$(awk '!/^-?$/; /^-?$/ { print "0"; };' <<< "${PRTS}")"
+	PRTS="$(clevis::zfs::get_prop "${DEV}" "${PRE}_prts")" || return 1
+	PRTS="${PRTS:-0}"
+	[[ "${PRTS}" =~ ^[0-9]+$ ]] || return 1
 
-	echo "${PRTS}"
+	local I IDX PRT OUT=''
+	for (( I=0; I<PRTS; I++ ))
+	do
+		IDX="$(printf '%02x' "${I}")"
+		PRT="$(clevis::zfs::get_prop "${DEV}" "${PRE}_prt_${IDX}")" || return 1
+		[ -n "${PRT}" ] || return 1
+		OUT="${OUT}${PRT}"
+	done
+
+	printf '%s\n' "${OUT}"
+}
+
+function clevis::zfs::set_dev_slt_val {
+	local DEV="${1}"
+	local SLT="${2}"
+	local VAL="${3}"
+	local STR="${4}"
+
+	local PRE="cur:slt_${SLT}_${VAL}"
+	local LEN="${#STR}"
+	local CAP="${CLEVIS_ZFS_CAP}"
+
+	local NEW_PRTS="$(((LEN+CAP-1)/CAP))"
+	[ "${NEW_PRTS}" -le 256 ] || return 1
+
+	local CUR_PRTS
+	CUR_PRTS="$(clevis::zfs::get_prop "${DEV}" "${PRE}_prts")" || return 1
+	CUR_PRTS="${CUR_PRTS:-0}"
+
+	local I IDX
+	for (( I=0; I<NEW_PRTS; I++ ))
+	do
+		IDX="$(printf '%02x' "${I}")"
+		clevis::zfs::set_prop "${DEV}" "${PRE}_prt_${IDX}" "${STR:$((I*CAP)):CAP}" || return 1
+	done
+
+	for (( I=NEW_PRTS; I<CUR_PRTS; I++ ))
+	do
+		IDX="$(printf '%02x' "${I}")"
+		clevis::zfs::del_prop "${DEV}" "${PRE}_prt_${IDX}" || return 1
+	done
+
+	if [ "${NEW_PRTS}" -gt 0 ]
+	then
+		clevis::zfs::set_prop "${DEV}" "${PRE}_prts" "${NEW_PRTS}" || return 1
+	else
+		clevis::zfs::del_prop "${DEV}" "${PRE}_prts" || return 1
+	fi
 }
 
 function clevis::zfs::get_dev_slt_cfg {
-	local DEV="${1}"
-	local SLT="${2}"
-
-	local PRTS="$(clevis::zfs::get_dev_slt_cfg_prts "${DEV}" "${SLT}")"
-
-	local CFG
-
-	local I
-	for (( I=0; I<PRTS; I++ ))
-	do
-		local IDX="$(printf '%02x' "${I}")"
-		local PRT="$(zfs get -H -o 'value' -s 'local' "io.github.latchset.clevis:cur:slt_${SLT}_cfg_prt_${IDX}" "${DEV}" 2>/dev/null)"
-
-		CFG="${CFG}${PRT}"
-	done
-
-	echo "${CFG}"
+	clevis::zfs::get_dev_slt_val "${1}" "${2}" 'cfg'
 }
 
 function clevis::zfs::set_dev_slt_cfg {
-	local DEV="${1}"
-	local SLT="${2}"
-	local CFG="${3}"
-
-	local LEN="${#CFG}"
-	local CAP='8192'
-
-	local NEW_PRTS="$(((LEN+CAP-1)/CAP))"
-	[ "${NEW_PRTS}" -le 256 ]
-
-	local I
-	for (( I=0; I<NEW_PRTS; I++ ))
-	do
-		local OFF="$((I*CAP))"
-		local PRT="${CFG:OFF:CAP}"
-		local IDX="$(printf '%02x' "${I}")"
-
-		zfs set "io.github.latchset.clevis:cur:slt_${SLT}_cfg_prt_${IDX}=${PRT}" "${DEV}"
-	done
-
-	local CUR_PRTS="$(clevis::zfs::get_dev_slt_cfg_prts "${DEV}" "${SLT}")"
-
-	local I
-	for (( I=NEW_PRTS; I<CUR_PRTS; I++ ))
-	do
-		local IDX="$(printf '%02x' "${I}")"
-
-		zfs inherit "io.github.latchset.clevis:cur:slt_${SLT}_cfg_prt_${IDX}" "${DEV}"
-	done
-
-	if [ "${NEW_PRTS}" -gt 0 ]
-	then
-		zfs set "io.github.latchset.clevis:cur:slt_${SLT}_cfg_prts=${NEW_PRTS}" "${DEV}"
-	else
-		zfs inherit "io.github.latchset.clevis:cur:slt_${SLT}_cfg_prts" "${DEV}"
-	fi
-}
-
-function clevis::zfs::get_dev_slt_jwe_prts {
-	local DEV="${1}"
-	local SLT="${2}"
-
-	local PRTS
-	PRTS="$(zfs get -H -o 'value' -s 'local' "io.github.latchset.clevis:cur:slt_${SLT}_jwe_prts" "${DEV}" 2>/dev/null)"
-	PRTS="$(awk '!/^-?$/; /^-?$/ { print "0"; };' <<< "${PRTS}")"
-
-	echo "${PRTS}"
+	clevis::zfs::set_dev_slt_val "${1}" "${2}" 'cfg' "${3}"
 }
 
 function clevis::zfs::get_dev_slt_jwe {
-	local DEV="${1}"
-	local SLT="${2}"
-
-	local PRTS="$(clevis::zfs::get_dev_slt_jwe_prts "${DEV}" "${SLT}")"
-
-	local JWE
-
-	local I
-	for (( I=0; I<PRTS; I++ ))
-	do
-		local IDX="$(printf '%02x' "${I}")"
-		local PRT="$(zfs get -H -o 'value' -s 'local' "io.github.latchset.clevis:cur:slt_${SLT}_jwe_prt_${IDX}" "${DEV}" 2>/dev/null)"
-
-		JWE="${JWE}${PRT}"
-	done
-
-	echo "${JWE}"
+	clevis::zfs::get_dev_slt_val "${1}" "${2}" 'jwe'
 }
 
 function clevis::zfs::set_dev_slt_jwe {
+	clevis::zfs::set_dev_slt_val "${1}" "${2}" 'jwe' "${3}"
+}
+
+function clevis::zfs::get_dev_slt_key {
+	# Prints the key held by slot SLT of DEV, if it unlocks DEV.
 	local DEV="${1}"
 	local SLT="${2}"
-	local JWE="${3}"
 
-	local LEN="${#JWE}"
-	local CAP='8192'
+	local JWE KEY
+	JWE="$(clevis::zfs::get_dev_slt_jwe "${DEV}" "${SLT}")" || return 1
+	[ -n "${JWE}" ] || return 1
 
-	local NEW_PRTS="$(((LEN+CAP-1)/CAP))"
-	[ "${NEW_PRTS}" -le 256 ]
+	KEY="$(printf '%s' "${JWE}" | clevis::zfs::decrypt)" || return 1
+	printf '%s' "${KEY}" | clevis::zfs::tst_key "${DEV}" || return 1
 
-	local I
-	for (( I=0; I<NEW_PRTS; I++ ))
-	do
-		local OFF="$((I*CAP))"
-		local PRT="${JWE:OFF:CAP}"
-		local IDX="$(printf '%02x' "${I}")"
-
-		zfs set "io.github.latchset.clevis:cur:slt_${SLT}_jwe_prt_${IDX}=${PRT}" "${DEV}"
-	done
-
-	local CUR_PRTS="$(clevis::zfs::get_dev_slt_jwe_prts "${DEV}" "${SLT}")"
-
-	local I
-	for (( I=NEW_PRTS; I<CUR_PRTS; I++ ))
-	do
-		local IDX="$(printf '%02x' "${I}")"
-
-		zfs inherit "io.github.latchset.clevis:cur:slt_${SLT}_jwe_prt_${IDX}" "${DEV}"
-	done
-
-	if [ "${NEW_PRTS}" -gt 0 ]
-	then
-		zfs set "io.github.latchset.clevis:cur:slt_${SLT}_jwe_prts=${NEW_PRTS}" "${DEV}"
-	else
-		zfs inherit "io.github.latchset.clevis:cur:slt_${SLT}_jwe_prts" "${DEV}"
-	fi
+	printf '%s' "${KEY}"
 }

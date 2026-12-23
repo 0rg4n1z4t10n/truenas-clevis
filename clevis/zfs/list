@@ -9,7 +9,7 @@ function ::usage {
 	echo
 	echo "${SUMMARY}:"
 	echo
-	echo '  -d DEV    The ZFS filesystem or volume on which to perform pin listing'
+	echo '  -d DEV    The ZFS encryption root on which to perform pin listing'
 	echo
 	exit 2
 }
@@ -35,28 +35,37 @@ do
 done
 
 function ::list {
+	local DEVS DEV SLTS I SLT PIN CFG
+
 	echo $'DEV\tSLT\tPIN\tCFG\t'
 
 	if [ -n "${DEV}" ]
 	then
 		DEVS="${DEV}"
 	else
-		DEVS="$(clevis::zfs::get_devs)"
+		DEVS="$(clevis::zfs::get_devs)" || return 1
 	fi
 
 	for DEV in ${DEVS}
 	do
-		SLTS="$(clevis::zfs::get_dev_slts "${DEV}")"
+		clevis::zfs::use_dev_src "${DEV}" || { echo "clevis-zfs METADATA IS INCONSISTENT: ${DEV}" >&2; continue; }
+		SLTS="$(clevis::zfs::get_dev_slts "${DEV}")" || continue
 
 		for (( I=0; I<SLTS; I++ ))
 		do
 			SLT="$(printf '%02x' "${I}")"
-			PIN="$(clevis::zfs::get_dev_slt_pin "${DEV}" "${SLT}")"
-			CFG="$(clevis::zfs::get_dev_slt_cfg "${DEV}" "${SLT}")"
+			PIN="$(clevis::zfs::get_dev_slt_pin "${DEV}" "${SLT}")" || PIN='?'
+			CFG="$(clevis::zfs::get_dev_slt_cfg "${DEV}" "${SLT}")" || CFG='?'
 
 			echo "${DEV}"$'\t'"${SLT}"$'\t'"${PIN}"$'\t'"${CFG}"$'\t'
 		done
 	done
 }
 
-::list | column -t -s $'\t'
+# column is not in every environment (ZFSBootMenu's, for one).
+if command -v column > /dev/null
+then
+	::list | column -t -s $'\t'
+else
+	::list
+fi

@@ -220,7 +220,7 @@ def installer_shell(con):
         i, _ = con.expect([r"Install/Upgrade", r"login:\s*$", r"[#$] $"], 900)
         if i == 0:
             time.sleep(2)
-            con.send("S")  # dialog: jump to "Shell"
+            con.send("2")  # dialog: the menu's tags are 1 to 4; 2 is Shell
             time.sleep(0.5)
             con.send("\r")
         elif i == 1:

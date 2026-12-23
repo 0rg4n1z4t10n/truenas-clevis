@@ -1,0 +1,42 @@
+#!/bin/bash -e
+
+# Copies each TrueNAS boot environment's kernel and command line from
+# grub.cfg to the properties ZFSBootMenu boots from:
+#   org.zfsbootmenu:active=on
+#   org.zfsbootmenu:kernel=<version of the kernel grub.cfg boots>
+#   org.zfsbootmenu:commandline=<its options>
+#
+# Run by update-grub, and by truenas-clevis-sync.path whenever TrueNAS
+# rewrites grub.cfg itself (kernel options, serial console, debug kernel).
+#
+# Usage: truenas-clevis-sync [ROOT]   (ROOT: where the BE is mounted)
+
+MNT="${1}"
+CFG="${MNT}/boot/grub/grub.cfg"
+
+if ! POOL="$(findmnt -n -o 'SOURCE' -M "${MNT}/boot/grub")" || [ ! -r "${CFG}" ]
+then
+	echo "truenas-clevis-sync: ${MNT}/boot/grub is not mounted" >&2
+	exit 0
+fi
+POOL="${POOL%%/*}"
+
+ROWS="$(zfs get -H -o 'name,value' -s 'local' 'truenas:kernel_version' 2>/dev/null)" || ROWS=''
+
+for KDEV in $(awk -v "pre=${POOL}/" 'index($1, pre) == 1 { print $1; }' <<< "${ROWS}")
+do
+	# The first `linux` line for this BE: "linux /ROOT/<be>@/boot/vmlinuz-<ver> <options>".
+	LINE="$(awk -v "path=${KDEV#"${POOL}"}@/boot/vmlinuz-" '$1 == "linux" && index($2, path) == 1 { print; exit; }' < "${CFG}")"
+
+	if [ -z "${LINE}" ]
+	then
+		continue
+	fi
+
+	KVER="$(awk '{ sub(/.*@\/boot\/vmlinuz-/, "", $2); print $2; }' <<< "${LINE}")"
+	CMDS="$(awk '{ $1 = ""; $2 = ""; sub("^" FS "+", ""); print; }' <<< "${LINE}")"
+
+	zfs set 'org.zfsbootmenu:active=on' "${KDEV}"
+	zfs set "org.zfsbootmenu:commandline=${CMDS}" "${KDEV}"
+	zfs set "org.zfsbootmenu:kernel=${KVER}" "${KDEV}"
+done

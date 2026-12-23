@@ -5,13 +5,15 @@ SUMMARY='Binds pin to a ZFS filesystem or volume'
 function ::usage {
 	exec 1>&2
 	echo
-	echo 'Usage: clevis zfs bind -d DEV [-s SLT] PIN CFG < KEY'
+	echo 'Usage: clevis zfs bind -d DEV [-s SLT] [-y] PIN CFG < KEY'
 	echo
 	echo "${SUMMARY}:"
 	echo
-	echo '  -d DEV    The ZFS filesystem or volume on which to perform pin binding'
+	echo '  -d DEV    The ZFS encryption root on which to perform pin binding'
 	echo
-	echo '  -s SLT    The pin slot to use'
+	echo '  -s SLT    The pin slot to use (replaces the binding in that slot)'
+	echo
+	echo '  -y        Trust the Tang advertisement without asking'
 	echo
 	echo '     PIN    The Clevis pin to use'
 	echo
@@ -22,6 +24,11 @@ function ::usage {
 	exit 2
 }
 
+function ::fail {
+	echo "${*}" >&2
+	exit 1
+}
+
 if [ "${#}" -eq 1 ] && [ "${1}" = '--summary' ]
 then
 	echo "${SUMMARY}"
@@ -30,7 +37,9 @@ fi
 
 . clevis-zfs-lib
 
-while getopts 'd:s:' 'OPT'
+YES=''
+
+while getopts 'd:s:y' 'OPT'
 do
 	case "${OPT}" in
 		d)
@@ -39,115 +48,157 @@ do
 		s)
 			SLT="${OPTARG}"
 			;;
+		y)
+			YES='-y'
+			;;
 		*)
 			::usage
 			;;
 	esac
 done
 
-if [ -z "${DEV}" ]
+shift "$((OPTIND-1))"
+
+if [ -z "${DEV}" ] || [ "${#}" -ne 2 ] || [ -z "${1}" ] || [ -z "${2}" ]
 then
 	::usage
 fi
 
-if ! PIN="${@:$((OPTIND++)):1}" || [ -z "${PIN}" ]
+PIN="${1}"
+CFG="${2}"
+
+if [ -n "${SLT}" ] && ! SLT="$(clevis::zfs::chk_slt "${SLT}")"
 then
-	::usage
+	::fail "INVALID clevis-zfs SLOT: ${SLT}"
 fi
 
-if ! CFG="${@:$((OPTIND++)):1}" || [ -z "${CFG}" ]
+if [ "$(zfs get -H -o 'value' 'encryptionroot' "${DEV}" 2>/dev/null)" != "${DEV}" ]
 then
-	::usage
+	::fail "NOT A ZFS ENCRYPTION ROOT: ${DEV}"
 fi
 
-if ! JWE="$(clevis encrypt "${PIN}" "${CFG}")"
+if ! KEY="$(cat)" || [ -z "${KEY}" ]
 then
-	echo -e "FAILED TO ENCRYPT KEY WITH clevis: ${PIN} ${CFG}"
-	exit 1
+	::fail 'NO KEY GIVEN ON STANDARD INPUT'
+fi
+
+if ! printf '%s' "${KEY}" | clevis::zfs::tst_key "${DEV}"
+then
+	::fail "KEY DOES NOT UNLOCK: ${DEV}"
+fi
+
+# shellcheck disable=SC2086
+if ! JWE="$(printf '%s' "${KEY}" | clevis encrypt "${PIN}" "${CFG}" ${YES})"
+then
+	::fail "FAILED TO ENCRYPT KEY WITH clevis: ${PIN} ${CFG}"
 fi
 
 if ! VER="$(clevis::zfs::get_dev_ver "${DEV}")"
 then
-	echo -e "FAILED TO RETRIEVE clevis-zfs SCHEMA VERSION: ${DEV}"
-	exit 1
+	::fail "FAILED TO RETRIEVE clevis-zfs SCHEMA VERSION: ${DEV}"
 fi
 
 case "${VER}" in
 	'')
 		if ! clevis::zfs::set_dev_ver "${DEV}"
 		then
-			echo -e "FAILED TO SET clevis-zfs SCHEMA VERSION: ${DEV}"
-			exit 1
+			::fail "FAILED TO SET clevis-zfs SCHEMA VERSION: ${DEV}"
 		fi
 		;;
 	1)
 		# NOP
 		;;
 	*)
-		echo -e "UNSUPPORTED clevis-zfs SCHEMA VERSION: ${VER}"
-		exit 1
+		::fail "UNSUPPORTED clevis-zfs SCHEMA VERSION: ${VER}"
 		;;
 esac
 
 if ! clevis::zfs::tst_dev_cur "${DEV}"
 then
-	echo -e "clevis-zfs METADATA IS INCONSISTENT: ${DEV}"
-	exit 1
+	::fail "clevis-zfs METADATA IS INCONSISTENT (run clevis zfs repair): ${DEV}"
 fi
 
 if [ -n "${SLT}" ]
 then
 	if ! SLTS="$(clevis::zfs::get_dev_slts "${DEV}")"
 	then
-		echo -e "FAILED TO RETRIEVE clevis-zfs SLOT COUNT: ${DEV}"
-		exit 1
+		::fail "FAILED TO RETRIEVE clevis-zfs SLOT COUNT: ${DEV}"
 	fi
 
-	if ! B10="$((16#${SLT}))" || ! SLT="$(printf '%02x' "${B10}")" || [ "${B10}" -ge "${SLTS}" ]
+	if [ "$((16#${SLT}))" -ge "${SLTS}" ]
 	then
-		echo -e "clevis-zfs SLOT NOT FOUND: ${SLT}"
-		exit 1
+		::fail "clevis-zfs SLOT NOT FOUND: ${SLT}"
 	fi
 fi
 
 if ! clevis::zfs::bak_dev "${DEV}"
 then
-	echo -e "clevis-zfs METADATA BACKUP FAILED: ${DEV}"
-	exit 1
+	::fail "clevis-zfs METADATA BACKUP FAILED: ${DEV}"
 fi
 
 if ! clevis::zfs::set_dev_cur_tag "${DEV}"
 then
-	echo -e "clevis-zfs METADATA LOCK FAILED: ${DEV}"
-	exit 1
+	::fail "clevis-zfs METADATA LOCK FAILED: ${DEV}"
 fi
 
-if [ -z "${SLT}" ] && ! SLT="$(clevis::zfs::new_dev_slt "${DEV}")"
-then
-	echo -e "clevis-zfs SLOT ALLOCATION FAILED: ${DEV}"
-	exit 1
-fi
+function ::write {
+	if [ -z "${SLT}" ] && ! SLT="$(clevis::zfs::new_dev_slt "${DEV}")"
+	then
+		echo "clevis-zfs SLOT ALLOCATION FAILED: ${DEV}" >&2
+		return 1
+	fi
 
-if ! clevis::zfs::set_dev_slt_pin "${DEV}" "${SLT}" "${PIN}"
-then
-	echo -e "FAILED TO SET clevis-zfs SLOT PIN: ${DEV}"
-	exit 1
-fi
+	if ! clevis::zfs::set_dev_slt_pin "${DEV}" "${SLT}" "${PIN}"
+	then
+		echo "FAILED TO SET clevis-zfs SLOT PIN: ${DEV}" >&2
+		return 1
+	fi
 
-if ! clevis::zfs::set_dev_slt_cfg "${DEV}" "${SLT}" "${CFG}"
-then
-	echo -e "FAILED TO SET clevis-zfs SLOT CFG: ${DEV}"
-	exit 1
-fi
+	if ! clevis::zfs::set_dev_slt_cfg "${DEV}" "${SLT}" "${CFG}"
+	then
+		echo "FAILED TO SET clevis-zfs SLOT CFG: ${DEV}" >&2
+		return 1
+	fi
 
-if ! clevis::zfs::set_dev_slt_jwe "${DEV}" "${SLT}" "${JWE}"
+	if ! clevis::zfs::set_dev_slt_jwe "${DEV}" "${SLT}" "${JWE}"
+	then
+		echo "FAILED TO SET clevis-zfs SLOT JWE: ${DEV}" >&2
+		return 1
+	fi
+
+	# Read the slot back and check that it gives the key.
+	if [ "$(clevis::zfs::get_dev_slt_jwe "${DEV}" "${SLT}")" != "${JWE}" ]
+	then
+		echo "clevis-zfs SLOT JWE READ BACK DIFFERS: ${DEV}" >&2
+		return 1
+	fi
+
+	if [ "$(clevis::zfs::get_dev_slt_cfg "${DEV}" "${SLT}")" != "${CFG}" ]
+	then
+		echo "clevis-zfs SLOT CFG READ BACK DIFFERS: ${DEV}" >&2
+		return 1
+	fi
+
+	if ! clevis::zfs::get_dev_slt_key "${DEV}" "${SLT}" > /dev/null
+	then
+		echo "clevis-zfs SLOT DOES NOT DECRYPT TO THE KEY: ${DEV} ${SLT}" >&2
+		return 1
+	fi
+}
+
+if ! ::write
 then
-	echo -e "FAILED TO SET clevis-zfs SLOT JWE: ${DEV}"
-	exit 1
+	if clevis::zfs::rec_dev "${DEV}"
+	then
+		::fail "BIND FAILED, PREVIOUS BINDINGS RESTORED: ${DEV}"
+	fi
+
+	::fail "BIND FAILED AND RESTORE FAILED (run clevis zfs repair): ${DEV}"
 fi
 
 if ! clevis::zfs::set_dev_cur_gat "${DEV}"
 then
-	echo -e "clevis-zfs METADATA UNLOCK FAILED: ${DEV}"
-	exit 1
+	::fail "clevis-zfs METADATA UNLOCK FAILED: ${DEV}"
 fi
+
+echo "${SLT}"

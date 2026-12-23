@@ -1,5 +1,26 @@
 #!/bin/bash -e
 
+# Replaces grub-install for the TrueNAS installer and updater (through the
+# chroot wrapper). Instead of GRUB, it puts the truenas-clevis ZFSBootMenu
+# image at EFI/debian/grubx64.efi; the installer then copies it to
+# EFI/boot/bootx64.efi.
+#
+# The image is downloaded from the release this script was built for
+# (TRUENAS_CLEVIS_VERSION, set when a release is made) and checked against
+# that release's SHA256SUMS before it replaces anything. If the download or
+# the check fails, the last image that was installed is used instead (saved
+# in /data/subsystems/truenas-clevis, and by the chroot wrapper just before
+# the updater formats the ESP), so an update never leaves the ESP empty.
+#
+# Settings, from the environment or from
+# /data/subsystems/truenas-clevis/config (KEY=VALUE lines, kept across
+# TrueNAS upgrades):
+#   TRUENAS_CLEVIS_VERSION     release tag to install, or "latest"
+#   TRUENAS_CLEVIS_EFI_URL     URL of BOOTx64.EFI (overrides the version)
+#   TRUENAS_CLEVIS_EFI_SHA256  expected SHA-256 of that file (else the
+#                              SHA256SUMS next to it is used)
+#   TRUENAS_CLEVIS_DOH_URL     DNS-over-HTTPS resolver, or "none"
+
 if [ "${0##*/}" = 'chroot' ]
 then
 	MNT="${1}"
@@ -25,6 +46,7 @@ case "${TGT}" in
 		# NOP
 		;;
 	i386-pc)
+		# ZFSBootMenu is EFI only; make.sh refuses BIOS installs.
 		exit 0
 		;;
 	x86_64-efi)
@@ -35,5 +57,122 @@ case "${TGT}" in
 		;;
 esac
 
-mkdir -p "${MNT}/${EFI:-boot/efi}/EFI/debian"
-curl -fLo "${MNT}/${EFI:-boot/efi}/EFI/debian/grubx64.efi" --doh-url "${TRUENAS_CLEVIS_DOH_URL:-https://1.1.1.1/dns-query}" "${TRUENAS_CLEVIS_EFI_URL:-https://github.com/0rg4n1z4t10n/truenas-clevis/releases/latest/download/BOOTx64.EFI}"
+REPO='https://github.com/0rg4n1z4t10n/truenas-clevis'
+DEFAULT_VERSION='latest'
+
+DATA='/data/subsystems/truenas-clevis'
+
+for F in "${DATA}/config" "${MNT}${DATA}/config"
+do
+	if [ -r "${F}" ]
+	then
+		while IFS='=' read -r KEY VAL
+		do
+			case "${KEY}" in
+				TRUENAS_CLEVIS_VERSION|TRUENAS_CLEVIS_EFI_URL|TRUENAS_CLEVIS_EFI_SHA256|TRUENAS_CLEVIS_DOH_URL)
+					[ -n "${!KEY}" ] || printf -v "${KEY}" '%s' "${VAL}"
+					;;
+			esac
+		done < "${F}"
+	fi
+done
+
+VERSION="${TRUENAS_CLEVIS_VERSION:-${DEFAULT_VERSION}}"
+DOH="${TRUENAS_CLEVIS_DOH_URL:-https://1.1.1.1/dns-query}"
+
+if [ -n "${TRUENAS_CLEVIS_EFI_URL}" ]
+then
+	URL="${TRUENAS_CLEVIS_EFI_URL}"
+elif [ "${VERSION}" = 'latest' ]
+then
+	URL="${REPO}/releases/latest/download/BOOTx64.EFI"
+else
+	URL="${REPO}/releases/download/${VERSION}/BOOTx64.EFI"
+fi
+
+DST="${MNT}/${EFI:-boot/efi}/EFI/debian"
+mkdir -p "${DST}"
+
+TMP="$(mktemp -d)"
+trap 'rm -Rf "${TMP}"' EXIT
+
+function ::fetch {
+	local SRC="${1}"
+	local OUT="${2}"
+	local -a ARGS=(-fsSL --retry 3 --connect-timeout 30 --max-time 600 -o "${OUT}")
+
+	if [ "${DOH}" != 'none' ] && curl "${ARGS[@]}" --doh-url "${DOH}" "${SRC}"
+	then
+		return 0
+	fi
+
+	curl "${ARGS[@]}" "${SRC}"
+}
+
+function ::verify {
+	local FILE="${1}"
+	local SUM
+
+	if [ -n "${TRUENAS_CLEVIS_EFI_SHA256}" ]
+	then
+		SUM="${TRUENAS_CLEVIS_EFI_SHA256}"
+	else
+		::fetch "${URL%/*}/SHA256SUMS" "${TMP}/SHA256SUMS" || return 1
+		SUM="$(awk '$2 == "BOOTx64.EFI" || $2 == "*BOOTx64.EFI" { print $1; }' "${TMP}/SHA256SUMS")"
+	fi
+
+	[[ "${SUM}" =~ ^[0-9a-f]{64}$ ]] || return 1
+	[ "$(sha256sum < "${FILE}" | awk '{ print $1; }')" = "${SUM}" ] || return 1
+
+	# A PE image starts with "MZ".
+	[ "$(head -c 2 "${FILE}")" = 'MZ' ]
+}
+
+NEW=''
+FETCHED=''
+
+if ::fetch "${URL}" "${TMP}/BOOTx64.EFI" && ::verify "${TMP}/BOOTx64.EFI"
+then
+	NEW="${TMP}/BOOTx64.EFI"
+	FETCHED='yes'
+	echo "truenas-clevis: installing ${URL}" >&2
+else
+	echo "truenas-clevis: could not download and verify ${URL}" >&2
+
+	for F in '/run/truenas-clevis/grubx64.efi.prev' "${DATA}/BOOTx64.EFI" "${MNT}${DATA}/BOOTx64.EFI"
+	do
+		if [ -s "${F}" ] && [ "$(head -c 2 "${F}")" = 'MZ' ]
+		then
+			NEW="${F}"
+			echo "truenas-clevis: reinstalling the previous image from ${F}" >&2
+			break
+		fi
+	done
+fi
+
+if [ -z "${NEW}" ]
+then
+	echo 'truenas-clevis: no ZFSBootMenu image to install' >&2
+	exit 1
+fi
+
+cp "${NEW}" "${DST}/.grubx64.efi.tmp"
+sync -f "${DST}/.grubx64.efi.tmp" 2>/dev/null || sync
+mv -f "${DST}/.grubx64.efi.tmp" "${DST}/grubx64.efi"
+
+# Keep a copy of what was downloaded and the settings that gave it in the
+# installed system, for later updates.
+if [ -n "${FETCHED}" ] && [ -d "${MNT}/data" ]
+then
+	mkdir -p "${MNT}${DATA}"
+	cp "${NEW}" "${MNT}${DATA}/.BOOTx64.EFI.tmp"
+	mv -f "${MNT}${DATA}/.BOOTx64.EFI.tmp" "${MNT}${DATA}/BOOTx64.EFI"
+
+	{
+		echo "TRUENAS_CLEVIS_VERSION=${VERSION}"
+		[ -z "${TRUENAS_CLEVIS_EFI_URL}" ] || echo "TRUENAS_CLEVIS_EFI_URL=${TRUENAS_CLEVIS_EFI_URL}"
+		[ -z "${TRUENAS_CLEVIS_EFI_SHA256}" ] || echo "TRUENAS_CLEVIS_EFI_SHA256=${TRUENAS_CLEVIS_EFI_SHA256}"
+		[ -z "${TRUENAS_CLEVIS_DOH_URL}" ] || echo "TRUENAS_CLEVIS_DOH_URL=${TRUENAS_CLEVIS_DOH_URL}"
+	} > "${MNT}${DATA}/.config.tmp"
+	mv -f "${MNT}${DATA}/.config.tmp" "${MNT}${DATA}/config"
+fi

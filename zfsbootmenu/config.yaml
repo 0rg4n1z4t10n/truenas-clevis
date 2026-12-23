@@ -1,4 +1,4 @@
 Kernel:
-  CommandLine: ip=dhcp libata.allow_tpm=1 rd.neednet=1
+  CommandLine: libata.allow_tpm=1
 EFI:
   Enabled: true

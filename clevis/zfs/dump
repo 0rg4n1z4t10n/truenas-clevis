@@ -9,9 +9,12 @@ function ::usage {
 	echo
 	echo "${SUMMARY}:"
 	echo
-	echo '  -d DEV    The ZFS filesystem or volume on which to perform key dumping'
+	echo '  -d DEV    The ZFS encryption root on which to perform key dumping'
 	echo
 	echo '  -s SLT    The pin slot to use'
+	echo
+	echo 'The key of DEV is written to /run/zfs/DEV.key, with / in DEV replaced'
+	echo 'by :, and only if it unlocks DEV.'
 	echo
 	exit 2
 }
@@ -24,14 +27,7 @@ fi
 
 . clevis-zfs-lib
 
-function ::dump {
-	local DEV="${1}"
-	local SLT="${2}"
-
-	local JWE="$(clevis::zfs::get_dev_slt_jwe "${DEV}" "${SLT}")"
-
-	echo -n "${JWE}" | clevis decrypt
-}
+umask 077
 
 while getopts 'd:s:' 'OPT'
 do
@@ -48,40 +44,59 @@ do
 	esac
 done
 
-DIR='/run/zfs'
-mkdir -m '0700' -p "${DIR}"
+if [ -n "${SLT}" ] && ! SLT="$(clevis::zfs::chk_slt "${SLT}")"
+then
+	echo "INVALID clevis-zfs SLOT: ${SLT}" >&2
+	exit 1
+fi
+
+mkdir -p '/run/zfs'
+chmod 0700 '/run/zfs'
+
+function ::dump {
+	local DEV="${1}"
+	local KEY="${2}"
+
+	local SLTS I CUR
+	local TMP="${KEY}.tmp"
+
+	clevis::zfs::use_dev_src "${DEV}" || return 1
+
+	if [ -n "${SLT}" ]
+	then
+		SLTS="${SLT}"
+	else
+		SLTS="$(clevis::zfs::get_dev_slts "${DEV}")" || return 1
+		SLTS="$(for (( I=0; I<SLTS; I++ )); do printf '%02x\n' "${I}"; done)"
+	fi
+
+	for CUR in ${SLTS}
+	do
+		if clevis::zfs::get_dev_slt_key "${DEV}" "${CUR}" > "${TMP}"
+		then
+			mv -f "${TMP}" "${KEY}"
+			return 0
+		fi
+	done
+
+	rm -f "${TMP}"
+	return 1
+}
 
 if [ -n "${DEV}" ]
 then
 	DEVS="${DEV}"
-else
-	DEVS="$(clevis::zfs::get_devs)"
+elif ! DEVS="$(clevis::zfs::get_devs)"
+then
+	echo 'FAILED TO LIST ZFS ENCRYPTION ROOTS' >&2
+	exit 1
 fi
+
+ERR=''
 
 for DEV in ${DEVS}
 do
-	KEY="${DIR}/${DEV//\//:}.key"
-
-	if [ -n "${SLT}" ]
-	then
-		::dump "${DEV}" "${SLT}" > "${KEY}" || rm -f "${KEY}"
-	else
-		SLTS="$(clevis::zfs::get_dev_slts "${DEV}")"
-
-		for (( I=0; I<SLTS; I++ ))
-		do
-			SLT="$(printf '%02x' "${I}")"
-
-			if ::dump "${DEV}" "${SLT}" > "${KEY}"
-			then
-				break
-			fi
-
-			rm -f "${KEY}"
-		done
-	fi
-
-	if [ ! -e "${KEY}" ]
+	if ! ::dump "${DEV}" "$(clevis::zfs::key_file "${DEV}")"
 	then
 		ERR="${DEV} ${ERR}"
 	fi

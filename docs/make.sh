@@ -1,31 +1,54 @@
 #!/bin/bash -e
 
+# Run from the TrueNAS installer's shell, as the README says:
+#   . <(curl -L --doh-url 'https://1.1.1.1/dns-query' 'https://github.com/0rg4n1z4t10n/truenas-clevis/releases/latest/download/make.sh')
+#
+# This file is sourced, so `set -e` does not apply and `exit` would close the
+# shell: every step checks for errors itself and uses `return`.
+
+function ::error {
+	dialog --keep-tite --title 'Error' --msgbox "\n${1}" '9' '70' 3>&2 2>&1 1>&3 || true
+	echo "truenas-clevis: ${1}" >&2
+}
+
 function ::passphrase {
+	local PASS_0 PASS_1
+
 	while true
 	do
-		PASS_0="$(dialog --keep-tite --title 'TrueNAS-Clevis' --insecure --passwordbox '\nEnter the encryption passphrase for "boot-pool":' '10' '70' 3>&2 2>&1 1>&3)"
+		PASS_0="$(dialog --keep-tite --title 'TrueNAS-Clevis' --insecure --passwordbox '\nEnter the encryption passphrase for "boot-pool":' '10' '70' 3>&2 2>&1 1>&3)" || true
 
-		if [ -z "${PASS_0}" ]
+		# ZFS takes passphrases of 8 to 512 characters.
+		if [ "${#PASS_0}" -lt 8 ] || [ "${#PASS_0}" -gt 512 ]
 		then
-			dialog --keep-tite --title 'Error' --msgbox '\nThe encryption passphrase cannot be empty.' '7' '70' 3>&2 2>&1 1>&3
+			dialog --keep-tite --title 'Error' --msgbox '\nThe encryption passphrase must be 8 to 512 characters long.' '7' '70' 3>&2 2>&1 1>&3 || true
 			continue
 		fi
 
-		PASS_1="$(dialog --keep-tite --title 'TrueNAS-Clevis' --insecure --passwordbox '\nConfirm the encryption passphrase for "boot-pool":' '10' '70' 3>&2 2>&1 1>&3)"
+		PASS_1="$(dialog --keep-tite --title 'TrueNAS-Clevis' --insecure --passwordbox '\nConfirm the encryption passphrase for "boot-pool":' '10' '70' 3>&2 2>&1 1>&3)" || true
 
 		if [ "${PASS_0}" != "${PASS_1}" ]
 		then
-			dialog --keep-tite --title 'Error' --msgbox '\nPassphrases do not match.' '7' '70' 3>&2 2>&1 1>&3
+			dialog --keep-tite --title 'Error' --msgbox '\nPassphrases do not match.' '7' '70' 3>&2 2>&1 1>&3 || true
 			continue
 		fi
 
-		echo -n "${PASS_1}"
+		printf '%s' "${PASS_1}"
 		break
 	done
 }
 
+if [ ! -d '/sys/firmware/efi' ]
+then
+	::error 'This system was booted in BIOS mode. truenas-clevis boots with ZFSBootMenu, which needs UEFI: reboot the installer in UEFI mode.'
+	return 1
+fi
+
+umask 077
+
 D='/run/zfs'
-mkdir -m '0700' -p "${D}"
+mkdir -p "${D}"
+chmod 0700 "${D}"
 
 F="${D}/boot-pool.key"
 ::passphrase > "${F}"
@@ -37,9 +60,20 @@ else
 	exec login -f "${USER}"
 fi
 
+umask 022
+
 F='/usr/lib/python3/dist-packages/truenas_installer/install.py'
 sed -Ei 's|"compatibility=grub2"|"compatibility=grub2",\n            "-o", "feature@encryption=enabled"|' "${F}"
 sed -Ei 's|"-O", "devices=off"|"-O", "devices=off",\n            "-O", "encryption=on",\n            "-O", "keyformat=passphrase",\n            "-O", f"keylocation=file:///run/zfs/{BOOT_POOL}.key"|' "${F}"
+
+# If this installer's code changed so that the edits did not apply, TrueNAS
+# would install without encryption. Stop instead.
+if ! grep -q '"feature@encryption=enabled"' "${F}" || ! grep -q '"encryption=on"' "${F}" || ! grep -q 'keylocation=file:///run/zfs/{BOOT_POOL}.key' "${F}"
+then
+	rm -f '/run/truenas-clevis'
+	::error "This TrueNAS installer is not supported by truenas-clevis: could not enable encryption in ${F}. Nothing was installed."
+	return 1
+fi
 
 D='/usr/local/sbin'
 mkdir -p "${D}"
@@ -47,27 +81,32 @@ mkdir -p "${D}"
 # --- EMBED
 
 F="${D}/chroot"
-echo -n 'IyEvYmluL2Jhc2ggLWUKCmNhc2UgIiR7Mn0iIGluCglncnViLWluc3RhbGwpCgkJLiBncnViLWluc3RhbGwKCQk7OwoJdXBkYXRlLWdydWIpCgkJLiB1cGRhdGUtZ3J1YgoJCTs7CgkqKQoJCWV4ZWMgL3Vzci9zYmluL2Nocm9vdCAiJHtAfSIKCQk7Owplc2FjCg==' | base64 -d > "${F}"
+echo -n 'IyEvYmluL2Jhc2ggLWUKCiMgSW50ZXJjZXB0cyBgY2hyb290IFJPT1QgQ01EIC4uLmAgZnJvbSB0aGUgVHJ1ZU5BUyBpbnN0YWxsZXIgYW5kIHVwZGF0ZXIuCgpjYXNlICIkezJ9IiBpbgoJZ3J1Yi1pbnN0YWxsKQoJCS4gZ3J1Yi1pbnN0YWxsCgkJOzsKCXVwZGF0ZS1ncnViKQoJCS4gdXBkYXRlLWdydWIKCQk7OwoJbWtkb3Nmc3xta2ZzLnZmYXR8bWtmcy5mYXQpCgkJIyBUaGUgdXBkYXRlciByZWZvcm1hdHMgdGhlIEVTUCBiZWZvcmUgaXQgcmVpbnN0YWxscyB0aGUgYm9vdCBsb2FkZXIuCgkJIyBTYXZlIHRoZSBpbWFnZSB0aGF0IGlzIHRoZXJlIG5vdywgc28gZ3J1Yi1pbnN0YWxsIGNhbiBmYWxsIGJhY2sgdG8KCQkjIGl0IGlmIHRoZSBuZXcgb25lIGNhbm5vdCBiZSBkb3dubG9hZGVkLgoJCVBBUlQ9IiR7KjogLTF9IgoJCWlmIFsgLWIgIiR7UEFSVH0iIF0KCQl0aGVuCgkJCU09IiQobWt0ZW1wIC1kKSIKCQkJaWYgbW91bnQgLW8gcm8gLXQgdmZhdCAiJHtQQVJUfSIgIiR7TX0iIDI+L2Rldi9udWxsCgkJCXRoZW4KCQkJCWlmIFsgLXMgIiR7TX0vRUZJL2RlYmlhbi9ncnVieDY0LmVmaSIgXQoJCQkJdGhlbgoJCQkJCW1rZGlyIC1wICcvcnVuL3RydWVuYXMtY2xldmlzJwoJCQkJCWNwICIke019L0VGSS9kZWJpYW4vZ3J1Yng2NC5lZmkiICcvcnVuL3RydWVuYXMtY2xldmlzL2dydWJ4NjQuZWZpLnByZXYnCgkJCQlmaQoJCQkJdW1vdW50ICIke019IgoJCQlmaQoJCQlybWRpciAiJHtNfSIKCQlmaQoJCWV4ZWMgL3Vzci9zYmluL2Nocm9vdCAiJHtAfSIKCQk7OwoJKikKCQlleGVjIC91c3Ivc2Jpbi9jaHJvb3QgIiR7QH0iCgkJOzsKZXNhYwo=' | base64 -d > "${F}"
 chmod +x "${F}"
 
 F="${D}/grub-install"
-echo -n 'IyEvYmluL2Jhc2ggLWUKCmlmIFsgIiR7MCMjKi99IiA9ICdjaHJvb3QnIF0KdGhlbgoJTU5UPSIkezF9IgpmaQoKZm9yIEFSRyBpbiAiJHtAfSIKZG8KCWNhc2UgIiR7QVJHfSIgaW4KCQktLWVmaS1kaXJlY3Rvcnk9KikKCQkJRUZJPSIke0FSRyMqPX0iCgkJCTs7CgkJLS10YXJnZXQ9KikKCQkJVEdUPSIke0FSRyMqPX0iCgkJCTs7CgkJLVw/fC1WfC0taGVscHwtLXVzYWdlfC0tdmVyc2lvbikKCQkJZXhlYyAiL3Vzci9zYmluLyR7MCMjKi99IiAiJHtAfSIKCQkJOzsKCWVzYWMKZG9uZQoKY2FzZSAiJHtUR1R9IiBpbgoJJycpCgkJIyBOT1AKCQk7OwoJaTM4Ni1wYykKCQlleGl0IDAKCQk7OwoJeDg2XzY0LWVmaSkKCQkjIE5PUAoJCTs7CgkqKQoJCWV4aXQgMQoJCTs7CmVzYWMKCm1rZGlyIC1wICIke01OVH0vJHtFRkk6LWJvb3QvZWZpfS9FRkkvZGViaWFuIgpjdXJsIC1mTG8gIiR7TU5UfS8ke0VGSTotYm9vdC9lZml9L0VGSS9kZWJpYW4vZ3J1Yng2NC5lZmkiIC0tZG9oLXVybCAiJHtUUlVFTkFTX0NMRVZJU19ET0hfVVJMOi1odHRwczovLzEuMS4xLjEvZG5zLXF1ZXJ5fSIgIiR7VFJVRU5BU19DTEVWSVNfRUZJX1VSTDotaHR0cHM6Ly9naXRodWIuY29tLzByZzRuMXo0dDEwbi90cnVlbmFzLWNsZXZpcy9yZWxlYXNlcy9sYXRlc3QvZG93bmxvYWQvQk9PVHg2NC5FRkl9Igo=' | base64 -d > "${F}"
+echo -n 'IyEvYmluL2Jhc2ggLWUKCiMgUmVwbGFjZXMgZ3J1Yi1pbnN0YWxsIGZvciB0aGUgVHJ1ZU5BUyBpbnN0YWxsZXIgYW5kIHVwZGF0ZXIgKHRocm91Z2ggdGhlCiMgY2hyb290IHdyYXBwZXIpLiBJbnN0ZWFkIG9mIEdSVUIsIGl0IHB1dHMgdGhlIHRydWVuYXMtY2xldmlzIFpGU0Jvb3RNZW51CiMgaW1hZ2UgYXQgRUZJL2RlYmlhbi9ncnVieDY0LmVmaTsgdGhlIGluc3RhbGxlciB0aGVuIGNvcGllcyBpdCB0bwojIEVGSS9ib290L2Jvb3R4NjQuZWZpLgojCiMgVGhlIGltYWdlIGlzIGRvd25sb2FkZWQgZnJvbSB0aGUgcmVsZWFzZSB0aGlzIHNjcmlwdCB3YXMgYnVpbHQgZm9yCiMgKFRSVUVOQVNfQ0xFVklTX1ZFUlNJT04sIHNldCB3aGVuIGEgcmVsZWFzZSBpcyBtYWRlKSBhbmQgY2hlY2tlZCBhZ2FpbnN0CiMgdGhhdCByZWxlYXNlJ3MgU0hBMjU2U1VNUyBiZWZvcmUgaXQgcmVwbGFjZXMgYW55dGhpbmcuIElmIHRoZSBkb3dubG9hZCBvcgojIHRoZSBjaGVjayBmYWlscywgdGhlIGxhc3QgaW1hZ2UgdGhhdCB3YXMgaW5zdGFsbGVkIGlzIHVzZWQgaW5zdGVhZCAoc2F2ZWQKIyBpbiAvZGF0YS9zdWJzeXN0ZW1zL3RydWVuYXMtY2xldmlzLCBhbmQgYnkgdGhlIGNocm9vdCB3cmFwcGVyIGp1c3QgYmVmb3JlCiMgdGhlIHVwZGF0ZXIgZm9ybWF0cyB0aGUgRVNQKSwgc28gYW4gdXBkYXRlIG5ldmVyIGxlYXZlcyB0aGUgRVNQIGVtcHR5LgojCiMgU2V0dGluZ3MsIGZyb20gdGhlIGVudmlyb25tZW50IG9yIGZyb20KIyAvZGF0YS9zdWJzeXN0ZW1zL3RydWVuYXMtY2xldmlzL2NvbmZpZyAoS0VZPVZBTFVFIGxpbmVzLCBrZXB0IGFjcm9zcwojIFRydWVOQVMgdXBncmFkZXMpOgojICAgVFJVRU5BU19DTEVWSVNfVkVSU0lPTiAgICAgcmVsZWFzZSB0YWcgdG8gaW5zdGFsbCwgb3IgImxhdGVzdCIKIyAgIFRSVUVOQVNfQ0xFVklTX0VGSV9VUkwgICAgIFVSTCBvZiBCT09UeDY0LkVGSSAob3ZlcnJpZGVzIHRoZSB2ZXJzaW9uKQojICAgVFJVRU5BU19DTEVWSVNfRUZJX1NIQTI1NiAgZXhwZWN0ZWQgU0hBLTI1NiBvZiB0aGF0IGZpbGUgKGVsc2UgdGhlCiMgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBTSEEyNTZTVU1TIG5leHQgdG8gaXQgaXMgdXNlZCkKIyAgIFRSVUVOQVNfQ0xFVklTX0RPSF9VUkwgICAgIEROUy1vdmVyLUhUVFBTIHJlc29sdmVyLCBvciAibm9uZSIKCmlmIFsgIiR7MCMjKi99IiA9ICdjaHJvb3QnIF0KdGhlbgoJTU5UPSIkezF9IgpmaQoKZm9yIEFSRyBpbiAiJHtAfSIKZG8KCWNhc2UgIiR7QVJHfSIgaW4KCQktLWVmaS1kaXJlY3Rvcnk9KikKCQkJRUZJPSIke0FSRyMqPX0iCgkJCTs7CgkJLS10YXJnZXQ9KikKCQkJVEdUPSIke0FSRyMqPX0iCgkJCTs7CgkJLVw/fC1WfC0taGVscHwtLXVzYWdlfC0tdmVyc2lvbikKCQkJZXhlYyAiL3Vzci9zYmluLyR7MCMjKi99IiAiJHtAfSIKCQkJOzsKCWVzYWMKZG9uZQoKY2FzZSAiJHtUR1R9IiBpbgoJJycpCgkJIyBOT1AKCQk7OwoJaTM4Ni1wYykKCQkjIFpGU0Jvb3RNZW51IGlzIEVGSSBvbmx5OyBtYWtlLnNoIHJlZnVzZXMgQklPUyBpbnN0YWxscy4KCQlleGl0IDAKCQk7OwoJeDg2XzY0LWVmaSkKCQkjIE5PUAoJCTs7CgkqKQoJCWV4aXQgMQoJCTs7CmVzYWMKClJFUE89J2h0dHBzOi8vZ2l0aHViLmNvbS8wcmc0bjF6NHQxMG4vdHJ1ZW5hcy1jbGV2aXMnCkRFRkFVTFRfVkVSU0lPTj0nbGF0ZXN0JwoKREFUQT0nL2RhdGEvc3Vic3lzdGVtcy90cnVlbmFzLWNsZXZpcycKCmZvciBGIGluICIke0RBVEF9L2NvbmZpZyIgIiR7TU5UfSR7REFUQX0vY29uZmlnIgpkbwoJaWYgWyAtciAiJHtGfSIgXQoJdGhlbgoJCXdoaWxlIElGUz0nPScgcmVhZCAtciBLRVkgVkFMCgkJZG8KCQkJY2FzZSAiJHtLRVl9IiBpbgoJCQkJVFJVRU5BU19DTEVWSVNfVkVSU0lPTnxUUlVFTkFTX0NMRVZJU19FRklfVVJMfFRSVUVOQVNfQ0xFVklTX0VGSV9TSEEyNTZ8VFJVRU5BU19DTEVWSVNfRE9IX1VSTCkKCQkJCQlbIC1uICIkeyFLRVl9IiBdIHx8IHByaW50ZiAtdiAiJHtLRVl9IiAnJXMnICIke1ZBTH0iCgkJCQkJOzsKCQkJZXNhYwoJCWRvbmUgPCAiJHtGfSIKCWZpCmRvbmUKClZFUlNJT049IiR7VFJVRU5BU19DTEVWSVNfVkVSU0lPTjotJHtERUZBVUxUX1ZFUlNJT059fSIKRE9IPSIke1RSVUVOQVNfQ0xFVklTX0RPSF9VUkw6LWh0dHBzOi8vMS4xLjEuMS9kbnMtcXVlcnl9IgoKaWYgWyAtbiAiJHtUUlVFTkFTX0NMRVZJU19FRklfVVJMfSIgXQp0aGVuCglVUkw9IiR7VFJVRU5BU19DTEVWSVNfRUZJX1VSTH0iCmVsaWYgWyAiJHtWRVJTSU9OfSIgPSAnbGF0ZXN0JyBdCnRoZW4KCVVSTD0iJHtSRVBPfS9yZWxlYXNlcy9sYXRlc3QvZG93bmxvYWQvQk9PVHg2NC5FRkkiCmVsc2UKCVVSTD0iJHtSRVBPfS9yZWxlYXNlcy9kb3dubG9hZC8ke1ZFUlNJT059L0JPT1R4NjQuRUZJIgpmaQoKRFNUPSIke01OVH0vJHtFRkk6LWJvb3QvZWZpfS9FRkkvZGViaWFuIgpta2RpciAtcCAiJHtEU1R9IgoKVE1QPSIkKG1rdGVtcCAtZCkiCnRyYXAgJ3JtIC1SZiAiJHtUTVB9IicgRVhJVAoKZnVuY3Rpb24gOjpmZXRjaCB7Cglsb2NhbCBTUkM9IiR7MX0iCglsb2NhbCBPVVQ9IiR7Mn0iCglsb2NhbCAtYSBBUkdTPSgtZnNTTCAtLXJldHJ5IDMgLS1jb25uZWN0LXRpbWVvdXQgMzAgLS1tYXgtdGltZSA2MDAgLW8gIiR7T1VUfSIpCgoJaWYgWyAiJHtET0h9IiAhPSAnbm9uZScgXSAmJiBjdXJsICIke0FSR1NbQF19IiAtLWRvaC11cmwgIiR7RE9IfSIgIiR7U1JDfSIKCXRoZW4KCQlyZXR1cm4gMAoJZmkKCgljdXJsICIke0FSR1NbQF19IiAiJHtTUkN9Igp9CgpmdW5jdGlvbiA6OnZlcmlmeSB7Cglsb2NhbCBGSUxFPSIkezF9IgoJbG9jYWwgU1VNCgoJaWYgWyAtbiAiJHtUUlVFTkFTX0NMRVZJU19FRklfU0hBMjU2fSIgXQoJdGhlbgoJCVNVTT0iJHtUUlVFTkFTX0NMRVZJU19FRklfU0hBMjU2fSIKCWVsc2UKCQk6OmZldGNoICIke1VSTCUvKn0vU0hBMjU2U1VNUyIgIiR7VE1QfS9TSEEyNTZTVU1TIiB8fCByZXR1cm4gMQoJCVNVTT0iJChhd2sgJyQyID09ICJCT09UeDY0LkVGSSIgfHwgJDIgPT0gIipCT09UeDY0LkVGSSIgeyBwcmludCAkMTsgfScgIiR7VE1QfS9TSEEyNTZTVU1TIikiCglmaQoKCVtbICIke1NVTX0iID1+IF5bMC05YS1mXXs2NH0kIF1dIHx8IHJldHVybiAxCglbICIkKHNoYTI1NnN1bSA8ICIke0ZJTEV9IiB8IGF3ayAneyBwcmludCAkMTsgfScpIiA9ICIke1NVTX0iIF0gfHwgcmV0dXJuIDEKCgkjIEEgUEUgaW1hZ2Ugc3RhcnRzIHdpdGggIk1aIi4KCVsgIiQoaGVhZCAtYyAyICIke0ZJTEV9IikiID0gJ01aJyBdCn0KCk5FVz0nJwpGRVRDSEVEPScnCgppZiA6OmZldGNoICIke1VSTH0iICIke1RNUH0vQk9PVHg2NC5FRkkiICYmIDo6dmVyaWZ5ICIke1RNUH0vQk9PVHg2NC5FRkkiCnRoZW4KCU5FVz0iJHtUTVB9L0JPT1R4NjQuRUZJIgoJRkVUQ0hFRD0neWVzJwoJZWNobyAidHJ1ZW5hcy1jbGV2aXM6IGluc3RhbGxpbmcgJHtVUkx9IiA+JjIKZWxzZQoJZWNobyAidHJ1ZW5hcy1jbGV2aXM6IGNvdWxkIG5vdCBkb3dubG9hZCBhbmQgdmVyaWZ5ICR7VVJMfSIgPiYyCgoJZm9yIEYgaW4gJy9ydW4vdHJ1ZW5hcy1jbGV2aXMvZ3J1Yng2NC5lZmkucHJldicgIiR7REFUQX0vQk9PVHg2NC5FRkkiICIke01OVH0ke0RBVEF9L0JPT1R4NjQuRUZJIgoJZG8KCQlpZiBbIC1zICIke0Z9IiBdICYmIFsgIiQoaGVhZCAtYyAyICIke0Z9IikiID0gJ01aJyBdCgkJdGhlbgoJCQlORVc9IiR7Rn0iCgkJCWVjaG8gInRydWVuYXMtY2xldmlzOiByZWluc3RhbGxpbmcgdGhlIHByZXZpb3VzIGltYWdlIGZyb20gJHtGfSIgPiYyCgkJCWJyZWFrCgkJZmkKCWRvbmUKZmkKCmlmIFsgLXogIiR7TkVXfSIgXQp0aGVuCgllY2hvICd0cnVlbmFzLWNsZXZpczogbm8gWkZTQm9vdE1lbnUgaW1hZ2UgdG8gaW5zdGFsbCcgPiYyCglleGl0IDEKZmkKCmNwICIke05FV30iICIke0RTVH0vLmdydWJ4NjQuZWZpLnRtcCIKc3luYyAtZiAiJHtEU1R9Ly5ncnVieDY0LmVmaS50bXAiIDI+L2Rldi9udWxsIHx8IHN5bmMKbXYgLWYgIiR7RFNUfS8uZ3J1Yng2NC5lZmkudG1wIiAiJHtEU1R9L2dydWJ4NjQuZWZpIgoKIyBLZWVwIGEgY29weSBvZiB3aGF0IHdhcyBkb3dubG9hZGVkIGFuZCB0aGUgc2V0dGluZ3MgdGhhdCBnYXZlIGl0IGluIHRoZQojIGluc3RhbGxlZCBzeXN0ZW0sIGZvciBsYXRlciB1cGRhdGVzLgppZiBbIC1uICIke0ZFVENIRUR9IiBdICYmIFsgLWQgIiR7TU5UfS9kYXRhIiBdCnRoZW4KCW1rZGlyIC1wICIke01OVH0ke0RBVEF9IgoJY3AgIiR7TkVXfSIgIiR7TU5UfSR7REFUQX0vLkJPT1R4NjQuRUZJLnRtcCIKCW12IC1mICIke01OVH0ke0RBVEF9Ly5CT09UeDY0LkVGSS50bXAiICIke01OVH0ke0RBVEF9L0JPT1R4NjQuRUZJIgoKCXsKCQllY2hvICJUUlVFTkFTX0NMRVZJU19WRVJTSU9OPSR7VkVSU0lPTn0iCgkJWyAteiAiJHtUUlVFTkFTX0NMRVZJU19FRklfVVJMfSIgXSB8fCBlY2hvICJUUlVFTkFTX0NMRVZJU19FRklfVVJMPSR7VFJVRU5BU19DTEVWSVNfRUZJX1VSTH0iCgkJWyAteiAiJHtUUlVFTkFTX0NMRVZJU19FRklfU0hBMjU2fSIgXSB8fCBlY2hvICJUUlVFTkFTX0NMRVZJU19FRklfU0hBMjU2PSR7VFJVRU5BU19DTEVWSVNfRUZJX1NIQTI1Nn0iCgkJWyAteiAiJHtUUlVFTkFTX0NMRVZJU19ET0hfVVJMfSIgXSB8fCBlY2hvICJUUlVFTkFTX0NMRVZJU19ET0hfVVJMPSR7VFJVRU5BU19DTEVWSVNfRE9IX1VSTH0iCgl9ID4gIiR7TU5UfSR7REFUQX0vLmNvbmZpZy50bXAiCgltdiAtZiAiJHtNTlR9JHtEQVRBfS8uY29uZmlnLnRtcCIgIiR7TU5UfSR7REFUQX0vY29uZmlnIgpmaQo=' | base64 -d > "${F}"
+chmod +x "${F}"
+
+F="${D}/truenas-clevis-sync"
+echo -n 'IyEvYmluL2Jhc2ggLWUKCiMgQ29waWVzIGVhY2ggVHJ1ZU5BUyBib290IGVudmlyb25tZW50J3Mga2VybmVsIGFuZCBjb21tYW5kIGxpbmUgZnJvbQojIGdydWIuY2ZnIHRvIHRoZSBwcm9wZXJ0aWVzIFpGU0Jvb3RNZW51IGJvb3RzIGZyb206CiMgICBvcmcuemZzYm9vdG1lbnU6YWN0aXZlPW9uCiMgICBvcmcuemZzYm9vdG1lbnU6a2VybmVsPTx2ZXJzaW9uIG9mIHRoZSBrZXJuZWwgZ3J1Yi5jZmcgYm9vdHM+CiMgICBvcmcuemZzYm9vdG1lbnU6Y29tbWFuZGxpbmU9PGl0cyBvcHRpb25zPgojCiMgUnVuIGJ5IHVwZGF0ZS1ncnViLCBhbmQgYnkgdHJ1ZW5hcy1jbGV2aXMtc3luYy5wYXRoIHdoZW5ldmVyIFRydWVOQVMKIyByZXdyaXRlcyBncnViLmNmZyBpdHNlbGYgKGtlcm5lbCBvcHRpb25zLCBzZXJpYWwgY29uc29sZSwgZGVidWcga2VybmVsKS4KIwojIFVzYWdlOiB0cnVlbmFzLWNsZXZpcy1zeW5jIFtST09UXSAgIChST09UOiB3aGVyZSB0aGUgQkUgaXMgbW91bnRlZCkKCk1OVD0iJHsxfSIKQ0ZHPSIke01OVH0vYm9vdC9ncnViL2dydWIuY2ZnIgoKaWYgISBQT09MPSIkKGZpbmRtbnQgLW4gLW8gJ1NPVVJDRScgLU0gIiR7TU5UfS9ib290L2dydWIiKSIgfHwgWyAhIC1yICIke0NGR30iIF0KdGhlbgoJZWNobyAidHJ1ZW5hcy1jbGV2aXMtc3luYzogJHtNTlR9L2Jvb3QvZ3J1YiBpcyBub3QgbW91bnRlZCIgPiYyCglleGl0IDAKZmkKUE9PTD0iJHtQT09MJSUvKn0iCgpST1dTPSIkKHpmcyBnZXQgLUggLW8gJ25hbWUsdmFsdWUnIC1zICdsb2NhbCcgJ3RydWVuYXM6a2VybmVsX3ZlcnNpb24nIDI+L2Rldi9udWxsKSIgfHwgUk9XUz0nJwoKZm9yIEtERVYgaW4gJChhd2sgLXYgInByZT0ke1BPT0x9LyIgJ2luZGV4KCQxLCBwcmUpID09IDEgeyBwcmludCAkMTsgfScgPDw8ICIke1JPV1N9IikKZG8KCSMgVGhlIGZpcnN0IGBsaW51eGAgbGluZSBmb3IgdGhpcyBCRTogImxpbnV4IC9ST09ULzxiZT5AL2Jvb3Qvdm1saW51ei08dmVyPiA8b3B0aW9ucz4iLgoJTElORT0iJChhd2sgLXYgInBhdGg9JHtLREVWIyIke1BPT0x9In1AL2Jvb3Qvdm1saW51ei0iICckMSA9PSAibGludXgiICYmIGluZGV4KCQyLCBwYXRoKSA9PSAxIHsgcHJpbnQ7IGV4aXQ7IH0nIDwgIiR7Q0ZHfSIpIgoKCWlmIFsgLXogIiR7TElORX0iIF0KCXRoZW4KCQljb250aW51ZQoJZmkKCglLVkVSPSIkKGF3ayAneyBzdWIoLy4qQFwvYm9vdFwvdm1saW51ei0vLCAiIiwgJDIpOyBwcmludCAkMjsgfScgPDw8ICIke0xJTkV9IikiCglDTURTPSIkKGF3ayAneyAkMSA9ICIiOyAkMiA9ICIiOyBzdWIoIl4iIEZTICIrIiwgIiIpOyBwcmludDsgfScgPDw8ICIke0xJTkV9IikiCgoJemZzIHNldCAnb3JnLnpmc2Jvb3RtZW51OmFjdGl2ZT1vbicgIiR7S0RFVn0iCgl6ZnMgc2V0ICJvcmcuemZzYm9vdG1lbnU6Y29tbWFuZGxpbmU9JHtDTURTfSIgIiR7S0RFVn0iCgl6ZnMgc2V0ICJvcmcuemZzYm9vdG1lbnU6a2VybmVsPSR7S1ZFUn0iICIke0tERVZ9Igpkb25lCg==' | base64 -d > "${F}"
 chmod +x "${F}"
 
 F="${D}/update-grub"
-echo -n 'IyEvYmluL2Jhc2ggLWUKCmlmIFsgIiR7MCMjKi99IiA9ICdjaHJvb3QnIF0KdGhlbgoJTU5UPSIkezF9IgpmaQoKIi91c3Ivc2Jpbi8kezAjIyovfSIgIiR7QH0iCgpQT09MPSIkKGZpbmRtbnQgLW4gLW8gJ1NPVVJDRScgLU0gIiR7TU5UfS9ib290L2dydWIiKSIKUE9PTD0iJHtQT09MJSUvKn0iCgpST1dTPSIkKHpmcyBnZXQgLUggLW8gJ25hbWUsdmFsdWUnIC1zICdsb2NhbCcgJ3RydWVuYXM6a2VybmVsX3ZlcnNpb24nIDI+L2Rldi9udWxsKSIKUk9XUz0iJChhd2sgLXYgInJlPV4ke1BPT0x9LyIgJyQxIH4gcmUgeyBwcmludCAkMSAiOyIgJDI7IH07JyA8PDwgIiR7Uk9XU30iKSIKCmZvciBST1cgaW4gJHtST1dTfQpkbwoJS0RFVj0iJHtST1clJTsqfSIKCUtWRVI9IiR7Uk9XIyMqO30iCgoJUFJFRj0iJChhd2sgJ3sgZ3N1YigvWysuXS8sICJbJl0iKTsgcHJpbnQ7IH0nIDw8PCAiJHtLREVWLyR7UE9PTH19IikiCglTVUZGPSIkKGF3ayAneyBnc3ViKC9bKy5dLywgIlsmXSIpOyBwcmludDsgfScgPDw8ICIke0tWRVJ9IikiCglDTURTPSIkKGF3ayAtdiAicmU9XiR7UFJFRn1ALy4rLSR7U1VGRn0kIiAnJDEgPT0gImxpbnV4IiAmJiAkMiB+IHJlIHsgJDEgPSAiIjsgJDIgPSAiIjsgc3ViKCJeIiBGUyAiKyIsICIiKTsgcHJpbnQ7IH0nIDwgIiR7TU5UfS9ib290L2dydWIvZ3J1Yi5jZmciKSIKCgl6ZnMgc2V0ICdvcmcuemZzYm9vdG1lbnU6YWN0aXZlPW9uJyAiJHtLREVWfSIKCXpmcyBzZXQgIm9yZy56ZnNib290bWVudTpjb21tYW5kbGluZT0ke0NNRFN9IiAiJHtLREVWfSIKCXpmcyBzZXQgIm9yZy56ZnNib290bWVudTprZXJuZWw9JHtLVkVSfSIgIiR7S0RFVn0iCmRvbmUK' | base64 -d > "${F}"
+echo -n 'IyEvYmluL2Jhc2ggLWUKCiMgUnVucyB0aGUgcmVhbCB1cGRhdGUtZ3J1YiwgdGhlbiBjb3BpZXMgZWFjaCBib290IGVudmlyb25tZW50J3Mga2VybmVsIGFuZAojIGNvbW1hbmQgbGluZSBmcm9tIGdydWIuY2ZnIHRvIHRoZSBaRlNCb290TWVudSBwcm9wZXJ0aWVzLgoKaWYgWyAiJHswIyMqL30iID0gJ2Nocm9vdCcgXQp0aGVuCglNTlQ9IiR7MX0iCmZpCgoiL3Vzci9zYmluLyR7MCMjKi99IiAiJHtAfSIKCnRydWVuYXMtY2xldmlzLXN5bmMgIiR7TU5UfSIK' | base64 -d > "${F}"
 chmod +x "${F}"
 
 # ... EMBED
 
-if [ -n "${TRUENAS_CLEVIS_DOH_URL}" ]
-then
-	echo "TRUENAS_CLEVIS_DOH_URL=${TRUENAS_CLEVIS_DOH_URL}" >> /etc/environment
-fi
-
-if [ -n "${TRUENAS_CLEVIS_EFI_URL}" ]
-then
-	echo "TRUENAS_CLEVIS_EFI_URL=${TRUENAS_CLEVIS_EFI_URL}" >> /etc/environment
-fi
+# Settings for grub-install (see sbin/grub-install); it also saves them to
+# /data/subsystems/truenas-clevis/config in the installed system.
+for KEY in TRUENAS_CLEVIS_VERSION TRUENAS_CLEVIS_EFI_URL TRUENAS_CLEVIS_EFI_SHA256 TRUENAS_CLEVIS_DOH_URL
+do
+	if [ -n "${!KEY}" ]
+	then
+		sed -i "/^${KEY}=/d" /etc/environment
+		echo "${KEY}=${!KEY}" >> /etc/environment
+	fi
+done
 
 exec login -f "${USER}"

@@ -19,6 +19,7 @@ PIDS=()
 PORT_A=17500
 PORT_B=17501
 PORT_F=17502
+PORT_S=17503
 
 function ::cleanup {
 	set +e
@@ -245,6 +246,149 @@ clevis zfs list -d "${POOL}" | grep -q "${PORT_F}" || ::fail 'slot 00 not overwr
 ::lock
 clevis zfs unlock -d "${POOL}"
 ::unlocked || ::fail 'unlock after overwrite failed'
+
+::step 'review 2: bind refuses a key that does not unlock the pool (key loaded)'
+if clevis zfs bind -d "${POOL}" tang "${TANG_A}" <<< 'typo-typo' 2>/dev/null; then ::fail 'bind accepted a wrong key'; fi
+::lock
+::step 'review 2: bind refuses a key that does not unlock the pool (key not loaded)'
+if clevis zfs bind -d "${POOL}" tang "${TANG_A}" <<< 'typo-typo' 2>/dev/null; then ::fail 'bind accepted a wrong key'; fi
+[ "$(::slots)" = '1' ] || ::fail "a refused bind changed the slots: $(::slots)"
+::consistent
+clevis zfs unlock -d "${POOL}"
+
+::step 'bind refuses a dataset that is not an encryption root'
+if clevis zfs bind -d "${POOL}/ROOT" tang "${TANG_A}" <<< "${PASS}" 2>/dev/null; then ::fail 'bind accepted a dataset that is not an encryption root'; fi
+
+::step '-y binds without the trust prompt'
+clevis zfs bind -d "${POOL}" -y tang "{\"url\":\"http://127.0.0.1:${PORT_B}\"}" < <(printf '%s' "${PASS}") > /dev/null
+[ "$(::slots)" = '2' ] || ::fail "expected 2 slots, got $(::slots)"
+
+# Writes slot SLT with PIN, CFG and JWE directly, the way an older bind or a
+# hand edit could have left it.
+function ::raw_slot {
+	(
+		. clevis-zfs-lib
+		clevis::zfs::bak_dev "${POOL}"
+		clevis::zfs::set_dev_cur_tag "${POOL}"
+		if [ "${1}" = 'new' ]; then SLT="$(clevis::zfs::new_dev_slt "${POOL}")"; else SLT="${1}"; fi
+		clevis::zfs::set_dev_slt_pin "${POOL}" "${SLT}" "${2}"
+		clevis::zfs::set_dev_slt_cfg "${POOL}" "${SLT}" "${3}"
+		clevis::zfs::set_dev_slt_jwe "${POOL}" "${SLT}" "${4}"
+		clevis::zfs::set_dev_cur_gat "${POOL}"
+	) || ::fail 'raw slot write failed'
+}
+
+::step 'review 2: dump and unlock skip a slot whose key is wrong'
+BAD="$(printf 'typo-typo' | clevis encrypt tang "${TANG_A}")"
+GOOD="$(::prop cur:slt_00_jwe_prt_00)"
+::raw_slot new tang "${TANG_A}" "${GOOD}"     # 02: a good copy of slot 00
+::raw_slot 00 tang "${TANG_A}" "${BAD}"       # 00: decrypts, but to a wrong key
+::raw_slot 01 tang "${TANG_A}" "${BAD}"       # 01: the same
+rm -f "/run/zfs/${POOL}.key"
+clevis zfs dump -d "${POOL}"
+[ "$(cat "/run/zfs/${POOL}.key")" = "${PASS}" ] || ::fail 'dump kept a key that does not unlock the pool'
+::lock
+clevis zfs unlock -d "${POOL}"
+::unlocked || ::fail 'unlock stopped at the slot with a wrong key'
+
+::step 'review 15: the key file is 0600 in a 0700 directory'
+[ "$(stat -c %a "/run/zfs/${POOL}.key")" = '600' ] || ::fail "key file mode $(stat -c %a "/run/zfs/${POOL}.key")"
+[ "$(stat -c %a /run/zfs)" = '700' ] || ::fail "/run/zfs mode $(stat -c %a /run/zfs)"
+
+::step 'review 3: a Tang server that never answers times out'
+socat "TCP-LISTEN:${PORT_S},bind=127.0.0.1,reuseaddr,fork" 'EXEC:sleep 3600' &
+PIDS+=("${!}")
+sleep 1
+SILENT="{\"url\":\"http://127.0.0.1:${PORT_S}\",\"adv\":\"${TMP}/adv-${PORT_A}.jws\"}"
+::raw_slot 00 tang "${SILENT}" "$(printf '%s' "${PASS}" | clevis encrypt tang "${SILENT}")"
+::raw_slot 01 tang "${SILENT}" "$(printf '%s' "${PASS}" | clevis encrypt tang "${SILENT}")"
+::lock
+START="${SECONDS}"
+CLEVIS_ZFS_TIMEOUT=5 clevis zfs unlock -d "${POOL}"
+[ "$((SECONDS - START))" -lt 40 ] || ::fail "unlock took $((SECONDS - START)) s with a silent server"
+::unlocked || ::fail 'unlock did not reach the slot after the silent ones'
+rm -f "/run/zfs/${POOL}.key"
+START="${SECONDS}"
+CLEVIS_ZFS_TIMEOUT=5 clevis zfs dump -d "${POOL}"
+[ "$((SECONDS - START))" -lt 40 ] || ::fail "dump took $((SECONDS - START)) s with a silent server"
+
+::step 'review 5: parts are at most 8191 characters'
+for KEY in $(zfs get -H -o property -s local all "${POOL}" | grep -E 'clevis:cur:slt_.._(cfg|jwe)_prt_')
+do
+	VAL="$(zfs get -H -o value "${KEY}" "${POOL}")"
+	[ "${#VAL}" -le 8191 ] || ::fail "${KEY} is ${#VAL} characters"
+done
+LONG="$(printf '%09000d' 0)"
+( . clevis-zfs-lib; clevis::zfs::set_dev_slt_cfg "${POOL}" 'fe' "${LONG}" ) || ::fail 'a 9000-character value was not stored'
+[ "$( . clevis-zfs-lib; clevis::zfs::get_dev_slt_cfg "${POOL}" 'fe')" = "${LONG}" ] || ::fail 'a 9000-character value did not read back'
+[ "$(::prop cur:slt_fe_cfg_prts)" = '2' ] || ::fail '9000 characters were not split in 2 parts'
+( . clevis-zfs-lib; clevis::zfs::set_dev_slt_cfg "${POOL}" 'fe' '' ) || ::fail 'could not clear the test value'
+
+::step 'review 6: a failed zfs set makes the library call fail'
+if ( . clevis-zfs-lib; clevis::zfs::set_dev_slt_cfg "${POOL}/does-not-exist" '00' 'x' ) 2>/dev/null; then ::fail 'set on a missing dataset reported success'; fi
+
+::step 'review 7: an interrupted change is detected, worked around and repaired'
+SLTS_BEFORE="$(::slots)"
+zfs set io.github.latchset.clevis:dat:cur_tag=interrupted "${POOL}"
+zfs set io.github.latchset.clevis:cur:slts=99 "${POOL}"
+if clevis zfs bind -d "${POOL}" tang "${TANG_A}" <<< "${PASS}" 2>/dev/null; then ::fail 'bind ran on inconsistent metadata'; fi
+if clevis zfs unbind -d "${POOL}" -s 00 2>/dev/null; then ::fail 'unbind ran on inconsistent metadata'; fi
+::lock
+CLEVIS_ZFS_TIMEOUT=5 clevis zfs unlock -d "${POOL}"   # reads the backup
+::unlocked || ::fail 'unlock did not use the backup of inconsistent metadata'
+clevis zfs repair -d "${POOL}"
+::consistent
+[ "$(::slots)" = "${SLTS_BEFORE}" ] || ::fail "repair restored $(::slots) slots, expected ${SLTS_BEFORE}"
+
+::step 'review 18: invalid slots give a clear error'
+for SLT in zz 1ff -1 ''
+do
+	set +e
+	OUT="$(clevis zfs unbind -d "${POOL}" -s "${SLT}" 2>&1)"; RC="${?}"
+	set -e
+	[ "${RC}" -ne 0 ] || ::fail "unbind accepted slot '${SLT}'"
+	! grep -q 'value too great\|syntax error' <<< "${OUT}" || ::fail "raw bash error for slot '${SLT}': ${OUT}"
+done
+
+::step 'review 2/14: the ZFSBootMenu passphrase hook asks until the passphrase is right'
+mkdir -p "${TMP}/dialog"
+cat > "${TMP}/dialog/dialog" << 'STUB'
+#!/bin/bash
+# Answers --passwordbox with the next line of $DIALOG_ANSWERS, on stderr as dialog does.
+case " ${*} " in
+	*' --passwordbox '*)
+		N="$(cat "${DIALOG_ANSWERS}.n" 2>/dev/null || echo 0)"
+		echo "$((N + 1))" > "${DIALOG_ANSWERS}.n"
+		LINE="$(sed -n "$((N + 1))p" "${DIALOG_ANSWERS}")"
+		[ -n "${LINE}" ] || exit 1
+		printf '%s' "${LINE}" >&2
+		;;
+esac
+STUB
+chmod +x "${TMP}/dialog/dialog"
+printf '%s\n' 'wrong passphrase' "${PASS}" > "${TMP}/answers"
+rm -f "/run/zfs/${POOL}.key" "${TMP}/answers.n"
+PATH="${TMP}/dialog:${PATH}" DIALOG_ANSWERS="${TMP}/answers" ZBM_ENCRYPTION_ROOT="${POOL}" \
+	bash "${ROOT}/zfsbootmenu/hooks/load-key.d/20-ensure-encryption-root-key.sh"
+[ "$(cat "/run/zfs/${POOL}.key")" = "${PASS}" ] || ::fail 'hook 20 wrote a wrong key'
+[ "$(cat "${TMP}/answers.n")" = '2' ] || ::fail 'hook 20 did not ask again after a wrong passphrase'
+[ "$(stat -c %a "/run/zfs/${POOL}.key")" = '600' ] || ::fail 'hook 20 key file is not 0600'
+# A valid key file is kept without asking.
+rm -f "${TMP}/answers.n"; : > "${TMP}/answers"
+PATH="${TMP}/dialog:${PATH}" DIALOG_ANSWERS="${TMP}/answers" ZBM_ENCRYPTION_ROOT="${POOL}" \
+	bash "${ROOT}/zfsbootmenu/hooks/load-key.d/20-ensure-encryption-root-key.sh"
+[ ! -e "${TMP}/answers.n" ] || ::fail 'hook 20 asked although the key file was valid'
+# A wrong key file is replaced.
+printf 'typo-typo' > "/run/zfs/${POOL}.key"
+printf '%s\n' "${PASS}" > "${TMP}/answers"
+PATH="${TMP}/dialog:${PATH}" DIALOG_ANSWERS="${TMP}/answers" ZBM_ENCRYPTION_ROOT="${POOL}" \
+	bash "${ROOT}/zfsbootmenu/hooks/load-key.d/20-ensure-encryption-root-key.sh"
+[ "$(cat "/run/zfs/${POOL}.key")" = "${PASS}" ] || ::fail 'hook 20 kept a wrong key file'
+
+::step 'the ZFSBootMenu clevis hook writes the key of the encryption root it is asked for'
+rm -f "/run/zfs/${POOL}.key"
+CLEVIS_ZFS_TIMEOUT=5 ZBM_ENCRYPTION_ROOT="${POOL}" bash "${ROOT}/zfsbootmenu/hooks/load-key.d/10-exec-clevis-zfs-dump.sh"
+[ "$(cat "/run/zfs/${POOL}.key")" = "${PASS}" ] || ::fail 'hook 10 did not write the key'
 
 echo
 echo 'PASS'

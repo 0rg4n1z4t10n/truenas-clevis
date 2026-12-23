@@ -1,11 +1,34 @@
 #!/bin/bash -e
 
+# Intercepts `chroot ROOT CMD ...` from the TrueNAS installer and updater.
+
 case "${2}" in
 	grub-install)
 		. grub-install
 		;;
 	update-grub)
 		. update-grub
+		;;
+	mkdosfs|mkfs.vfat|mkfs.fat)
+		# The updater reformats the ESP before it reinstalls the boot loader.
+		# Save the image that is there now, so grub-install can fall back to
+		# it if the new one cannot be downloaded.
+		PART="${*: -1}"
+		if [ -b "${PART}" ]
+		then
+			M="$(mktemp -d)"
+			if mount -o ro -t vfat "${PART}" "${M}" 2>/dev/null
+			then
+				if [ -s "${M}/EFI/debian/grubx64.efi" ]
+				then
+					mkdir -p '/run/truenas-clevis'
+					cp "${M}/EFI/debian/grubx64.efi" '/run/truenas-clevis/grubx64.efi.prev'
+				fi
+				umount "${M}"
+			fi
+			rmdir "${M}"
+		fi
+		exec /usr/sbin/chroot "${@}"
 		;;
 	*)
 		exec /usr/sbin/chroot "${@}"
